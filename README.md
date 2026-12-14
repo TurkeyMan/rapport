@@ -62,8 +62,9 @@ build/bin/rapport-demo
 build/bin/rapport-canvas
 ```
 
-The preview covers these three examples. Tables display text only. Trees,
-document tabs, drag and drop, printing and the full gallery are pending.
+The preview covers these three examples and Tortilla’s history window.
+It supports painted table cells, search fields, menus, split views and
+document tabs. Trees, drag and drop, printing and the full gallery are pending.
 
 ## Known limitations
 

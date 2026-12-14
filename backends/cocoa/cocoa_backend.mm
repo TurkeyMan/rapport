@@ -2,6 +2,7 @@
 #include "rapport/backend.h"
 #include "rapport/sys.h"
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include <deque>
 #include <mutex>
@@ -89,7 +90,15 @@ static NSImage* symbol(const icon& i)
               return YES;
             }];
     }
+    if (!i.file.empty())
+    {
+        auto* type = i.file.ends_with("/")
+                         ? UTTypeFolder
+                         : [UTType typeWithFilenameExtension:str(i.file).pathExtension];
+        return [NSWorkspace.sharedWorkspace iconForContentType:type ?: UTTypeData];
+    }
     NSString* name = @{
+        @"edit-find-symbolic" : @"magnifyingglass",
         @"zoom-original" : @"1.magnifyingglass",
         @"edit-copy" : @"doc.on.doc",
         @"view-fullscreen" : @"arrow.up.left.and.arrow.down.right"
@@ -116,6 +125,9 @@ static key_event key_pressed(NSEvent* event)
     unichar c = [s characterAtIndex:0];
     switch (c)
     {
+    case '\t': e.key = key::tab; break;
+    case NSPageUpFunctionKey: e.key = key::page_up; break;
+    case NSPageDownFunctionKey: e.key = key::page_down; break;
     case 27: e.key = key::escape; break;
     case '\r': e.key = key::enter; break;
     case ' ': e.key = key::space; break;
@@ -207,7 +219,8 @@ public:
     void set_icon(const icon& i) override
     {
         view.image = symbol(i);
-        view.imagePosition = view.image ? NSImageLeft : NSNoImage;
+        if (view.imagePosition != NSImageOnly)
+            view.imagePosition = view.image ? NSImageLeft : NSNoImage;
     }
     void on_click(std::function<void()> fn) override { connect(view, std::move(fn)); }
 };
@@ -233,6 +246,14 @@ public:
     }
 };
 
+static void set_check_state(NSButton* button, check_state state)
+{
+    button.allowsMixedState = state == check_state::indeterminate;
+    button.state = button.allowsMixedState         ? NSControlStateValueMixed
+                   : state == check_state::checked ? NSControlStateValueOn
+                                                   : NSControlStateValueOff;
+}
+
 class cocoa_check : public control<check, NSButton>
 {
 public:
@@ -248,13 +269,7 @@ public:
                : checked()                            ? check_state::checked
                                                       : check_state::unchecked;
     }
-    void set_state(check_state s) override
-    {
-        view.allowsMixedState = s == check_state::indeterminate;
-        view.state = view.allowsMixedState       ? NSControlStateValueMixed
-                     : s == check_state::checked ? NSControlStateValueOn
-                                                 : NSControlStateValueOff;
-    }
+    void set_state(check_state s) override { set_check_state(view, s); }
     void on_toggled(std::function<void(bool)> f) override
     {
         connect(view,
@@ -402,10 +417,19 @@ public:
     cocoa_text(NSScrollView* v, const spec::text_view& s)
         : control(v)
         , field((NSTextView*)v.documentView)
+        , monospace(s.monospace)
     {
         action = [RAPAction new];
         field.delegate = action;
         field.richText = NO;
+        if (!s.wrap)
+        {
+            v.hasHorizontalScroller = YES;
+            field.horizontallyResizable = YES;
+            field.textContainer.widthTracksTextView = NO;
+            field.textContainer.containerSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+        }
+        field.textContainerInset = NSMakeSize(2, 4);
         if (s.monospace)
             field.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
                                                      weight:NSFontWeightRegular];
@@ -416,9 +440,34 @@ public:
     void set_text(const std::string& s, std::vector<span> spans) override
     {
         field.string = str(s);
+        [field.textStorage setAttributes:attributes({.monospace = monospace})
+                                   range:NSMakeRange(0, field.string.length)];
+        [field scrollRangeToVisible:NSMakeRange(0, 0)];
+        // Diff spans are UTF-8 byte offsets. Walk the text once, even for
+        // large patches, and keep the base font on coloured lines.
+        size_t byte = 0;
+        NSUInteger index = 0;
+        auto offset = [&](size_t end)
+        {
+            end = std::min(end, s.size());
+            if (end < byte) byte = index = 0;
+            for (; byte < end; ++byte)
+            {
+                auto c = static_cast<unsigned char>(s[byte]);
+                if ((c & 0xc0) != 0x80) index += c >= 0xf0 ? 2 : 1;
+            }
+            return index;
+        };
+        [field.textStorage beginEditing];
         for (auto& part : spans)
+        {
+            auto start = offset(part.begin), end = offset(part.end);
+            if (start >= end || end > field.string.length) continue;
+            part.style.monospace |= monospace;
             [field.textStorage addAttributes:attributes(part.style)
-                                       range:range(s, part.begin, part.end)];
+                                       range:NSMakeRange(start, end - start)];
+        }
+        [field.textStorage endEditing];
     }
     void append(const std::string& s, const text_style& style) override
     {
@@ -438,7 +487,12 @@ public:
         };
         return {index(r.location), index(NSMaxRange(r))};
     }
-    void select(size_t a, size_t b) override { field.selectedRange = range(text(), a, b); }
+    void focus() override { [field.window makeFirstResponder:field]; }
+    void select(size_t a, size_t b) override
+    {
+        field.selectedRange = range(text(), a, b);
+        [field scrollRangeToVisible:field.selectedRange];
+    }
 
 private:
     static NSRange range(const std::string& s, size_t a, size_t b)
@@ -447,9 +501,11 @@ private:
         return NSMakeRange(start, str(s.substr(0, b)).length - start);
     }
     NSTextView* field;
+    bool monospace;
 };
 }  // namespace rap::cocoa
 #include "cocoa_canvas.h"
+#include "cocoa_controls.h"
 #include "cocoa_table.h"
 
 @interface RAPWindow : NSWindow <NSWindowDelegate>
@@ -459,6 +515,7 @@ private:
     std::function<void(dialog_role)> finished;
     std::function<void(bool)> fullscreenChanged;
     std::function<bool(const key_event&)> keyHandler;
+    std::function<bool(key_event)> documentKey;
     BOOL dialog;
 }
 @end
@@ -500,10 +557,37 @@ private:
 {
     if (auto f = fullscreenChanged) f(false);
 }
+// Give the tab strip first refusal on Command-W before File > Close
+// reaches the whole window. Other menu shortcuts keep their usual targets.
+- (BOOL)performKeyEquivalent:(NSEvent*)e
+{
+    if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand))
+    {
+        auto k = key_pressed(e);
+        if (auto f = documentKey; f && f(k)) return YES;
+        if (k.modifiers == mod_meta && (k.codepoint == 'f' || k.codepoint == 's'))
+        {
+            k.modifiers = mod_ctrl;
+            if (auto f = keyHandler; f && f(k)) return YES;
+        }
+    }
+    return [super performKeyEquivalent:e];
+}
 - (void)sendEvent:(NSEvent*)e
 {
-    if (e.type == NSEventTypeKeyDown && ![self.firstResponder isKindOfClass:NSTextView.class])
-        if (auto f = keyHandler; f && f(key_pressed(e))) return;
+    if (e.type == NSEventTypeKeyDown)
+    {
+        auto k = key_pressed(e);
+        bool editing = [self.firstResponder isKindOfClass:NSTextView.class] &&
+                       [(NSTextView*)self.firstResponder isEditable];
+        if (!editing || ![(NSTextView*)self.firstResponder hasMarkedText])
+        {
+            if (auto f = documentKey; f && f(k)) return;
+            if (!editing || k.key == key::escape || k.key == key::f3 || k.key == key::f5 ||
+                (k.modifiers == mod_ctrl && k.codepoint == 'f'))
+                if (auto f = keyHandler; f && f(k)) return;
+        }
+    }
     [super sendEvent:e];
 }
 @end
@@ -527,6 +611,7 @@ public:
     }
     void set_sizes(const std::vector<float>& sizes) override
     {
+        [view.window.contentView layoutSubtreeIfNeeded];
         CGFloat pos = 0;
         for (size_t i = 0; i < sizes.size() && i + 1 < view.arrangedSubviews.count; ++i)
         {
@@ -575,11 +660,16 @@ static void pin(NSView* view, NSView* parent, CGFloat margin)
     ]];
 }
 
+}  // namespace rap::cocoa
+#include "cocoa_pages.h"
+namespace rap::cocoa
+{
 class cocoa_window final : public rap::window
 {
 public:
-    cocoa_window(const window_spec& spec, NSWindow* parent, build_sink& sink)
+    cocoa_window(const window_spec& spec, NSWindow* parent, build_sink& sink, float row_height)
         : sink_(sink)
+        , row_height_(row_height)
     {
         NSWindowStyleMask style =
             NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
@@ -594,8 +684,20 @@ public:
         win.delegate = win;
         win->dialog = spec.dialog;
         set_title(spec.title);
-        auto* content = build(spec.content, true);
-        CGFloat margin = spec.margins ? 20 : 0;
+        NSView* content = build(spec.content, true);
+        if (spec.tabs)
+        {
+            auto& docs = add<cocoa_documents>(*spec.tabs, stack(), *spec.tabs);
+            win->documentKey = [&docs](key_event e) { return docs.handle(e); };
+            auto* column = stack(true);
+            [column addArrangedSubview:docs.view];
+            [column addArrangedSubview:content];
+            [docs.view.widthAnchor constraintEqualToAnchor:column.widthAnchor].active = YES;
+            [content.widthAnchor constraintEqualToAnchor:column.widthAnchor].active = YES;
+            [docs.view.heightAnchor constraintEqualToConstant:26].active = YES;
+            content = column;
+        }
+        CGFloat margin = spec.margins ? (spec.dialog ? 20 : 10) : 0;
         pin(content, win.contentView, margin);
         [win.contentView layoutSubtreeIfNeeded];
         auto fit = win.contentView.fittingSize;
@@ -613,6 +715,7 @@ public:
         win->finished = {};
         win->fullscreenChanged = {};
         win->keyHandler = {};
+        win->documentKey = {};
         close();
         widgets_.clear();
         [win close];
@@ -693,20 +796,27 @@ private:
     {
         auto w = std::make_unique<T>(std::forward<Args>(args)...);
         auto& result = *w;
-        widgets_.push_back(std::move(w));
+        owner_->push_back(std::move(w));
         sink_.created(s, result);
         return result;
     }
 
-    NSView* build(const node& n, bool vertical)
+    NSView* build(const node& n, bool vertical, bool pane = false)
     {
         auto* v =
             std::visit([&](const auto& s) -> NSView* { return make(n, s, vertical); }, n.spec);
         v.translatesAutoresizingMaskIntoConstraints = NO;
-        if (auto width = pixels(n.common.width))
-            [v.widthAnchor constraintEqualToConstant:width].active = YES;
-        if (auto height = pixels(n.common.height))
-            [v.heightAnchor constraintEqualToConstant:height].active = YES;
+        // A split view uses its panes' initial frames. A fixed constraint
+        // here would pull the divider back after every drag.
+        if (pane)
+            [v setFrameSize:NSMakeSize(pixels(n.common.width), pixels(n.common.height))];
+        else
+        {
+            if (auto width = pixels(n.common.width))
+                [v.widthAnchor constraintEqualToConstant:width].active = YES;
+            if (auto height = pixels(n.common.height))
+                [v.heightAnchor constraintEqualToConstant:height].active = YES;
+        }
         if (n.common.stretch || std::holds_alternative<spec::spacer>(n.spec))
         {
             auto axis = vertical ? NSLayoutConstraintOrientationVertical
@@ -714,7 +824,7 @@ private:
             [v setContentHuggingPriority:1 forOrientation:axis];
             [v setContentCompressionResistancePriority:250 forOrientation:axis];
         }
-        else if (vertical && [v isKindOfClass:NSStackView.class] &&
+        else if (!pixels(n.common.height) && vertical && [v isKindOfClass:NSStackView.class] &&
                  [(NSStackView*)v orientation] == NSUserInterfaceLayoutOrientationHorizontal)
         {
             auto* height = [v.heightAnchor constraintEqualToConstant:v.fittingSize.height];
@@ -732,10 +842,47 @@ private:
             [row addArrangedSubview:v];
             if (vertical && !pixels(child.common.width))
                 [v.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+            if (!vertical && [v isKindOfClass:NSStackView.class] && !child.common.stretch &&
+                !pixels(child.common.width))
+            {
+                auto* natural = [v.widthAnchor constraintEqualToConstant:v.fittingSize.width];
+                natural.priority = 200;
+                natural.active = YES;
+            }
         }
         if (n.common.handle || !n.common.visible || !n.common.tooltip.empty())
             add<control<widget>>(n, row);
         return row;
+    }
+    // Dynamic pages own their bindings, so removing a tab releases its models
+    // and controls independently of the window and its other tabs.
+    page build_child(const node& n)
+    {
+        page p;
+        auto* previous = std::exchange(owner_, &p.widgets);
+        p.root = build(n, true);
+        owner_ = previous;
+        return p;
+    }
+    NSView* make(const node& n, const spec::group& s, bool)
+    {
+        auto* box = [NSBox new];
+        box.title = title(s.title);
+        pin(build(s.content.front(), true), box.contentView, 0);
+        return add<control<widget>>(n, box).view;
+    }
+    NSView* make(const node& n, const spec::stack& s, bool)
+    {
+        auto& pages = add<cocoa_stack>(n, [NSView new],
+                                       [this](const node& child) { return build_child(child); });
+        for (size_t i = 0; i < s.ids.size(); ++i) pages.add(s.ids[i], s.pages[i]);
+        return pages.view;
+    }
+    NSView* make(const node& n, const spec::tabs& s, bool)
+    {
+        return add<cocoa_tabs>(n, stack(true), s,
+                               [this](const node& child) { return build_child(child); })
+            .view;
     }
     NSView* make(const node& n, const spec::box& s, bool)
     {
@@ -804,6 +951,43 @@ private:
         add<cocoa_check>(n, b).set_state(s.state);
         return b;
     }
+    NSView* make(const node& n, const spec::menu_button& s, bool)
+    {
+        auto* b = [NSButton buttonWithTitle:title(s.text) target:nil action:nil];
+        return add<cocoa_menu_button>(n, b, s).view;
+    }
+    NSView* make(const node& n, const spec::entry& s, bool)
+    {
+        NSTextField* field;
+        if (s.password)
+            field = [NSSecureTextField new];
+        else if (s.clearable)
+            field = [NSSearchField new];
+        else
+            field = [NSTextField new];
+        return add<cocoa_entry>(n, field, s).with_actions(s);
+    }
+    NSView* make(const node& n, const spec::drop_down& s, bool)
+    {
+        auto& w = add<cocoa_dropdown>(n, [[NSPopUpButton alloc] initWithFrame:NSZeroRect
+                                                                    pullsDown:NO]);
+        w.set_items(s.items);
+        w.set_current(s.current);
+        return w.view;
+    }
+    NSView* make(const node& n, const spec::progress_bar&, bool)
+    {
+        auto* bar = [NSProgressIndicator new];
+        bar.style = NSProgressIndicatorStyleBar;
+        return add<cocoa_progress>(n, bar).view;
+    }
+    NSView* make(const node& n, const spec::date_picker& s, bool)
+    {
+        auto* picker = [NSDatePicker new];
+        picker.datePickerElements = NSDatePickerElementFlagYearMonthDay;
+        add<cocoa_date>(n, picker).set_date(s.date);
+        return picker;
+    }
     NSView* make(const node& n, const spec::combo& s, bool)
     {
         return add<cocoa_combo>(n, [NSComboBox new], s).view;
@@ -846,14 +1030,34 @@ private:
     }
     NSView* make(const node& n, const spec::list& s, bool)
     {
-        return add<cocoa_table>(n, [NSScrollView new], s).view;
+        return add<cocoa_table>(n, [NSScrollView new], s, row_height_).view;
     }
     NSView* make(const node& n, const spec::splitter& s, bool)
     {
         auto* split = [NSSplitView new];
         split.vertical = s.dir == orientation::horizontal;
         split.dividerStyle = s.thin ? NSSplitViewDividerStyleThin : NSSplitViewDividerStyleThick;
-        for (auto& pane : s.panes) [split addArrangedSubview:build(pane, !split.vertical)];
+        for (auto& pane : s.panes)
+        {
+            auto* child = build(pane, !split.vertical, true);
+            [split addArrangedSubview:child];
+            auto* dimension = split.vertical ? child.widthAnchor : child.heightAnchor;
+            // Keep enough space for at least a header and a few rows.
+            auto* minimum = [dimension constraintGreaterThanOrEqualToConstant:100];
+            minimum.priority = NSLayoutPriorityDefaultLow + 50;
+            minimum.active = YES;
+        }
+        if (s.panes.size() == 2 && s.panes[0].common.stretch && s.panes[1].common.stretch)
+        {
+            auto* a = split.arrangedSubviews.firstObject;
+            auto* b = split.arrangedSubviews.lastObject;
+            CGFloat ratio = CGFloat(s.panes[0].common.stretch) / s.panes[1].common.stretch;
+            auto* hint = [(split.vertical ? a.widthAnchor : a.heightAnchor)
+                constraintEqualToAnchor:(split.vertical ? b.widthAnchor : b.heightAnchor)
+                             multiplier:ratio];
+            hint.priority = 200;
+            hint.active = YES;
+        }
         add<cocoa_splitter>(n, split);
         return split;
     }
@@ -906,8 +1110,10 @@ private:
         throw std::runtime_error("Unsupported Cocoa widget " + std::to_string(n.spec.index()));
     }
     build_sink& sink_;
+    float row_height_;
     __weak NSWindow* parent_ = nil;
-    std::vector<std::unique_ptr<widget>> widgets_;
+    widget_list widgets_;
+    widget_list* owner_ = &widgets_;
     std::function<void()> destroyed_;
 };
 }  // namespace rap::cocoa
@@ -977,6 +1183,7 @@ public:
             auto* result = new cocoa_backend;
             NSApp.delegate = result->delegate;
             install_menu();
+            result->row_height = look.row_height;
             result->set_color_scheme(look.color_scheme);
             return result;
         }
@@ -992,7 +1199,7 @@ public:
     {
         @autoreleasepool
         {
-            return std::make_unique<cocoa_window>(spec, handle(parent), sink);
+            return std::make_unique<cocoa_window>(spec, handle(parent), sink, row_height);
         }
     }
     int run() override
@@ -1182,6 +1389,7 @@ public:
     void set_busy(bool) override {}
 
 private:
+    float row_height = 0;
     RAPApplicationDelegate* delegate = [RAPApplicationDelegate new];
     struct pending
     {
