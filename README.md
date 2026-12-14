@@ -3,7 +3,7 @@
 Rapport is a portable platform toolkit abstraction; making desktop apps feel native everywhere.
 
 Write your application once, in modern C++, and rapport presents it through
-each platform's own toolkit: Win32 on Windows, and GTK or Qt on Linux, chosen
+each platform's own toolkit: Win32 on Windows, Qt on macOS, and GTK or Qt on Linux, chosen
 to match the desktop it runs on. Your users get the real thing: native
 controls, menus, dialogs, keyboard handling and accessibility, looking and
 behaving exactly as they expect. You get one clean API.
@@ -48,7 +48,24 @@ int main(int argc, char** argv)
 - **Light.** Plain C++ and CMake, with nothing to ship beyond the toolkit the
   platform already has.
 
+## Building on macOS
+
+Use Xcode with the macOS 27 SDK and Homebrew for the Qt 6 backend.
+
+```sh
+brew install cmake ninja qtbase
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=/usr/bin/clang++ -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+The core uses FSEvents, Image I/O and Keychain. It can be built without
+Qt by setting `-DRAPPORT_BACKEND_QT6=OFF`.
+
 ## Known limitations
+
+- The macOS port has no GPU backend or Open With chooser.
 
 - GTK 3 on Wayland at fractional scales draws at the next whole scale and
   the compositor scales it down: the right size, slightly soft. GTK 4 and Qt
