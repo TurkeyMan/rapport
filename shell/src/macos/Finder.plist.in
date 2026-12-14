@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>@ARG_ID@.Finder</string>
+    <key>CFBundleName</key><string>@display@</string>
+    <key>CFBundleDisplayName</key><string>@display@</string>
+    <key>CFBundleExecutable</key><string>@executable@Finder</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleVersion</key><string>@version@</string>
+    <key>CFBundleShortVersionString</key><string>@version@</string>
+    <key>RAPToolbarSymbol</key><string>@ARG_MACOS_TOOLBAR_SYMBOL@</string>
+    <key>RAPToolbarTip</key><string>@tip@</string>
+    <key>NSExtension</key>
+    <dict>
+        <key>NSExtensionPointIdentifier</key><string>com.apple.FinderSync</string>
+        <key>NSExtensionPrincipalClass</key><string>RAPFinder</string>
+        <key>NSExtensionAttributes</key><dict/>
+    </dict>
+</dict>
+</plist>

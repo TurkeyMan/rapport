@@ -2,6 +2,7 @@
 // file manager. Built by rapport_add_shell_extension() for testing.
 //   probe [--background] [--extended] [--invoke ID] PATH...
 // With --background, the one PATH is the folder clicked in.
+// --configuration prints the directories and badge artwork without a menu.
 #include <rapport/shell.h>
 
 #include <chrono>
@@ -43,6 +44,15 @@ void print(const std::vector<rap::shell::menu_item>& items, int depth)
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::strcmp(argv[1], "--configuration") == 0)
+    {
+        auto provider = rap::shell::make_provider();
+        for (const auto& path : provider->monitored_directories())
+            std::printf("directory %s\n", path.string().c_str());
+        for (const auto& badge : provider->badge_kinds())
+            std::printf("badge %s %s\n", badge.id.c_str(), badge.icon.c_str());
+        return 0;
+    }
     rap::shell::selection sel;
     std::string invoke;
     for (int i = 1; i < argc; ++i)

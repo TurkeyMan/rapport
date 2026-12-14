@@ -67,6 +67,25 @@ It supports painted table cells, row checkboxes, outline views, search fields,
 menus, split views and document tabs. Tables support dragging rows and cell
 labels, and windows can accept files. Printing and the full gallery are pending.
 
+### Finder Sync
+
+On macOS, pass `MACOS_BUNDLE` to `rapport_add_shell_extension` with the
+app's CMake target. Use the app's bundle identifier as `ID`. Enable
+Objective-C++ in the host project and link the app to `rapport::shell_finder`.
+Rapport embeds a sandboxed Finder Sync extension and a private XPC service
+in the bundle. The service hosts the same `rap::shell::provider` used by
+the other platforms.
+
+Implement `monitored_directories()` to choose where Finder asks for menus
+and badges. Pass the provider's PNG icons in `MACOS_RESOURCES`. Call
+`rap::shell::monitored_directories_changed()` when the list changes and
+`rap::shell::show_finder_settings()` to let the user enable the extension.
+The provider can use `rap::shell::host_executable()` to launch the app.
+Use `<target>-probe --configuration` to inspect the directories and badges.
+
+The nested bundles use ad hoc signing by default. For a signed build, set
+`MACOS_SIGN_IDENTITY` and sign the host after adding the extension.
+
 ## Known limitations
 
 - The macOS port has no GPU backend or Open With chooser.

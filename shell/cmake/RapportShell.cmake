@@ -1,6 +1,9 @@
 # rapport_add_shell_extension(<target>
 #     NAME <shown name> ID <reverse-dns id> [WINDOWS_CLSID {GUID}]
 #     [WINDOWS_COMMAND_CLSID {GUID}] [RESOURCE_DIR <absolute dir>]
+#     [MACOS_BUNDLE <app target> MACOS_RESOURCES <icons...>]
+#     [MACOS_TOOLBAR_SYMBOL <SF Symbol> MACOS_TOOLBAR_TIP <tooltip>]
+#     [MACOS_SIGN_IDENTITY <identity>]
 #     SOURCES <provider sources...>)
 #
 # Builds the app's provider (defined with RAPPORT_SHELL_PROVIDER) into:
@@ -16,10 +19,15 @@
 #                   lists them. Dolphin's badges are a second module,
 #                   <target>-dolphin-badges, in the same component. RESOURCE_DIR is where the app installs the
 #                   menu's icons (rap::shell::resource_dir()).
+#   <target>-finder and <target>-service on macOS, embedded in MACOS_BUNDLE
+#                   before the app signs itself. ID must match the host's
+#                   bundle identifier. Omit MACOS_BUNDLE for a probe alone.
 #   <target>-probe  prints the provider's menu for some paths, for testing
 # Link the provider's own dependencies to <target>_provider.
 function(rapport_add_shell_extension target)
-    cmake_parse_arguments(ARG "" "NAME;ID;WINDOWS_CLSID;WINDOWS_COMMAND_CLSID;RESOURCE_DIR" "SOURCES" ${ARGN})
+    cmake_parse_arguments(ARG ""
+        "NAME;ID;WINDOWS_CLSID;WINDOWS_COMMAND_CLSID;RESOURCE_DIR;MACOS_BUNDLE;MACOS_SIGN_IDENTITY;MACOS_TOOLBAR_SYMBOL;MACOS_TOOLBAR_TIP"
+        "SOURCES;MACOS_RESOURCES" ${ARGN})
     if(NOT ARG_NAME OR NOT ARG_ID OR NOT ARG_SOURCES)
         message(FATAL_ERROR "rapport_add_shell_extension(${target}): NAME, ID and SOURCES are required")
     endif()
@@ -45,6 +53,11 @@ function(rapport_add_shell_extension target)
     # module with no sources of its own.
     add_executable(${target}-probe $<TARGET_OBJECTS:rapport_shell_probe> ${info})
     target_link_libraries(${target}-probe PRIVATE ${target}_provider)
+
+    if(APPLE AND ARG_MACOS_BUNDLE)
+        include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Finder.cmake")
+        rapport_build_finder_extension(${target} "${info}")
+    endif()
 
     if(WIN32)
         add_library(${target} MODULE ${info} ${RAPPORT_SHELL_EXPLORER_DEF})
