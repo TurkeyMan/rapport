@@ -53,6 +53,11 @@ static NSPasteboardType dragType(const std::string& mime)
 {
     return YES;
 }
+- (void)viewDidChangeEffectiveAppearance
+{
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
 - (void)drawRect:(NSRect)dirty
 {
     NSTableView* table = self.table;

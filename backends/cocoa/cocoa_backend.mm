@@ -138,10 +138,17 @@ static key_event key_pressed(NSEvent* event)
     unichar c = [s characterAtIndex:0];
     switch (c)
     {
+    case NSBackTabCharacter:
     case '\t': e.key = key::tab; break;
+    case NSHomeFunctionKey: e.key = key::home; break;
+    case NSEndFunctionKey: e.key = key::end; break;
+    case NSDeleteFunctionKey: e.key = key::delete_; break;
+    case NSDeleteCharacter:
+    case NSBackspaceCharacter: e.key = key::backspace; break;
     case NSPageUpFunctionKey: e.key = key::page_up; break;
     case NSPageDownFunctionKey: e.key = key::page_down; break;
     case 27: e.key = key::escape; break;
+    case NSEnterCharacter:
     case '\r': e.key = key::enter; break;
     case ' ': e.key = key::space; break;
     case NSLeftArrowFunctionKey: e.key = key::left; break;
@@ -458,6 +465,7 @@ public:
         action = [RAPAction new];
         field.delegate = action;
         field.richText = NO;
+        field.allowsUndo = YES;
         if (!s.wrap)
         {
             v.hasHorizontalScroller = YES;
@@ -465,7 +473,7 @@ public:
             field.textContainer.widthTracksTextView = NO;
             field.textContainer.containerSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
         }
-        field.textContainerInset = NSMakeSize(2, 4);
+        field.textContainerInset = s.compact ? NSMakeSize(2, 4) : NSMakeSize(4, 6);
         if (s.monospace)
             field.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
                                                      weight:NSFontWeightRegular];
@@ -553,11 +561,39 @@ private:
     std::function<void(bool)> fullscreenChanged;
     std::function<bool(const key_event&)> keyHandler;
     std::function<bool(key_event)> documentKey;
+    __weak NSView* documentStrip;
     std::function<void(const std::vector<std::string>&)> filesDropped;
     BOOL dialog;
+    std::vector<menu_bar_item> menus;
+    bool menusVisible;
 }
 @end
+#include "cocoa_menus.h"
 @implementation RAPWindow
+- (void)windowDidBecomeKey:(NSNotification*)note
+{
+    install_menu(self);
+}
+- (void)windowDidResignKey:(NSNotification*)note
+{
+    if (menu_owner == self) install_menu();
+}
+- (void)newDocumentTab:(id)sender
+{
+    if (auto f = documentKey) f({.key = key::character, .codepoint = 't', .modifiers = mod_ctrl});
+}
+- (void)closeDocumentTab:(id)sender
+{
+    if (auto f = documentKey) f({.key = key::character, .codepoint = 'w', .modifiers = mod_ctrl});
+}
+- (void)previousDocumentTab:(id)sender
+{
+    if (auto f = documentKey) f({.key = key::tab, .modifiers = mod_ctrl | mod_shift});
+}
+- (void)nextDocumentTab:(id)sender
+{
+    if (auto f = documentKey) f({.key = key::tab, .modifiers = mod_ctrl});
+}
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender
 {
     return filesDropped && [sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL]
@@ -615,18 +651,31 @@ private:
 {
     if (auto f = fullscreenChanged) f(false);
 }
-// Give the tab strip first refusal on Command-W before File > Close
-// reaches the whole window. Other menu shortcuts keep their usual targets.
+// Translate the shared window commands, leaving text editing and other
+// key equivalents to AppKit's responder chain.
 - (BOOL)performKeyEquivalent:(NSEvent*)e
 {
     if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand))
     {
         auto k = key_pressed(e);
+        NSTextView* editor = [self.firstResponder isKindOfClass:NSTextView.class]
+                                 ? (NSTextView*)self.firstResponder
+                                 : nil;
+        if (editor.hasMarkedText) return [super performKeyEquivalent:e];
         if (auto f = documentKey; f && f(k)) return YES;
-        if (k.modifiers == mod_meta && (k.codepoint == 'f' || k.codepoint == 's'))
+        if (auto f = keyHandler; f && (k.modifiers & ~mod_shift) == mod_meta)
         {
-            k.modifiers = mod_ctrl;
-            if (auto f = keyHandler; f && f(k)) return YES;
+            if (k.modifiers == mod_meta && k.codepoint == 'r')
+            {
+                if (f({.key = key::f5})) return YES;
+            }
+            else if ((!editor && k.codepoint == 'z') ||
+                     (k.modifiers == mod_meta &&
+                      (k.key == key::enter || k.codepoint == 'f' || k.codepoint == 's')))
+            {
+                k.modifiers = (k.modifiers & mod_shift) | mod_ctrl;
+                if (f(k)) return YES;
+            }
         }
     }
     return [super performKeyEquivalent:e];
@@ -701,7 +750,7 @@ static NSStackView* stack(bool vertical = false)
                              : NSUserInterfaceLayoutOrientationHorizontal;
     s.alignment = vertical ? NSLayoutAttributeLeading : NSLayoutAttributeCenterY;
     s.distribution = NSStackViewDistributionFill;
-    s.spacing = vertical ? 12 : 8;
+    s.spacing = vertical ? 10 : 8;
     s.detachesHiddenViews = YES;
     return s;
 }
@@ -743,11 +792,15 @@ public:
         win.releasedWhenClosed = NO;
         win.delegate = win;
         win->dialog = spec.dialog;
+        win->menus = spec.menu_bar;
+        win->menusVisible = true;
         set_title(spec.title);
         NSView* content = build(spec.content, true);
         if (spec.tabs)
         {
             auto& docs = add<cocoa_documents>(*spec.tabs, stack(), *spec.tabs, this);
+            win.tabbingMode = NSWindowTabbingModeDisallowed;
+            win->documentStrip = docs.view;
             win->documentKey = [&docs](key_event e) { return docs.handle(e); };
             auto* column = stack(true);
             [column addArrangedSubview:docs.view];
@@ -757,19 +810,18 @@ public:
             [docs.view.heightAnchor constraintEqualToConstant:26].active = YES;
             content = column;
         }
-        CGFloat margin = spec.margins ? (spec.dialog ? 20 : 10) : 0;
+        CGFloat margin = spec.margins ? (spec.dialog ? 20 : 12) : 0;
         pin(content, win.contentView, margin);
         [win.contentView layoutSubtreeIfNeeded];
         auto fit = win.contentView.fittingSize;
         CGFloat width = MAX(fit.width, pixels(spec.width, spec.dialog ? 520 : 700));
-        [win setContentSize:NSMakeSize(width, MAX(fit.height,
-                                                  pixels(spec.height, spec.dialog ? 0 : 460)))];
-        [win.contentView layoutSubtreeIfNeeded];
+        resize({float(width), float(MAX(fit.height, pixels(spec.height, spec.dialog ? 0 : 460)))});
         [win center];
     }
     ~cocoa_window()
     {
         if (destroyed_) destroyed_();
+        if (menu_owner == win) install_menu();
         win.delegate = nil;
         win->closing = {};
         win->finished = {};
@@ -786,10 +838,16 @@ public:
     {
         if (parent_ && !win.sheetParent)
             [parent_ beginSheet:win completionHandler:nil];
-        else if (getenv("RAPPORT_NO_ACTIVATE"))
-            [win orderFront:nil];
         else
-            [win makeKeyAndOrderFront:nil];
+        {
+            if (getenv("RAPPORT_NO_ACTIVATE"))
+                [win orderFront:nil];
+            else
+                [win makeKeyAndOrderFront:nil];
+            // A command-line launch may show a window before the application
+            // is active. Install its shortcuts even without a key window.
+            if (!NSApp.keyWindow && menu_owner != win) install_menu(win);
+        }
     }
     void present() override
     {
@@ -807,7 +865,9 @@ public:
     size_f size() const override { return dimensions(win.contentView.bounds.size); }
     void resize(size_f s) override
     {
-        [win setContentSize:NSMakeSize(s.w, s.h)];
+        // A saved size can come from a larger screen or a different layout.
+        auto area = [win contentRectForFrameRect:(win.screen ?: NSScreen.mainScreen).visibleFrame];
+        [win setContentSize:NSMakeSize(MIN(s.w, NSWidth(area)), MIN(s.h, NSHeight(area)))];
         [win.contentView layoutSubtreeIfNeeded];
     }
     void set_min_size(size_f s) override { win.contentMinSize = NSMakeSize(s.w, s.h); }
@@ -839,7 +899,11 @@ public:
     }
     void set_icon(const icon&) override {}
     void set_app_id(const std::string&) override {}
-    void set_menu_bar_visible(bool) override {}
+    void set_menu_bar_visible(bool visible) override
+    {
+        win->menusVisible = visible;
+        if (menu_owner == win) install_menu(win);
+    }
     void on_key(std::function<bool(const key_event&)> f) override
     {
         win->keyHandler = std::move(f);
@@ -895,6 +959,15 @@ private:
         else if (!pixels(n.common.height) && vertical && [v isKindOfClass:NSStackView.class] &&
                  [(NSStackView*)v orientation] == NSUserInterfaceLayoutOrientationHorizontal)
         {
+            // A wrapping label's height depends on its current text and width.
+            for (NSView* child in [(NSStackView*)v arrangedSubviews])
+                if ([child isKindOfClass:NSTextField.class] && [(NSTextField*)child cell].wraps)
+                {
+                    auto* fit = [v.heightAnchor constraintEqualToAnchor:child.heightAnchor];
+                    fit.priority = NSLayoutPriorityDefaultHigh;
+                    fit.active = YES;
+                    return v;
+                }
             auto* height = [v.heightAnchor constraintEqualToConstant:v.fittingSize.height];
             height.priority = NSLayoutPriorityDefaultHigh;
             height.active = YES;
@@ -996,7 +1069,7 @@ private:
             auto* field = s.wrap ? [NSTextField wrappingLabelWithString:str(s.text)]
                                  : [NSTextField labelWithString:str(s.text)];
             field.selectable = s.selectable;
-            if (s.wrap) field.preferredMaxLayoutWidth = 480;
+            if (s.wrap && !n.common.stretch) field.preferredMaxLayoutWidth = 480;
             if (s.ellipsize) field.lineBreakMode = NSLineBreakByTruncatingTail;
             v = field;
         }
@@ -1124,9 +1197,7 @@ private:
             [split addArrangedSubview:child];
             auto* dimension = split.vertical ? child.widthAnchor : child.heightAnchor;
             // Keep enough space for at least a header and a few rows.
-            auto* minimum = [dimension constraintGreaterThanOrEqualToConstant:100];
-            minimum.priority = NSLayoutPriorityDefaultLow + 50;
-            minimum.active = YES;
+            [dimension constraintGreaterThanOrEqualToConstant:96].active = YES;
         }
         if (s.panes.size() == 2 && s.panes[0].common.stretch && s.panes[1].common.stretch)
         {
@@ -1145,6 +1216,8 @@ private:
     NSView* make(const node& n, const spec::form& s, bool)
     {
         auto* grid = [NSGridView new];
+        grid.rowSpacing = 8;
+        grid.columnSpacing = 10;
         for (size_t i = 0; i < s.fields.size(); ++i)
         {
             NSView* label = i < s.label_widgets.size() && s.label_widgets[i]
@@ -1209,8 +1282,18 @@ private:
 @implementation RAPApplicationDelegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender
 {
-    // Return control to the C++ main function for normal teardown.
-    [sender stop:nil];
+    // Give each window its usual chance to save or veto the close. The
+    // last window's normal close handler can finish its work before quit.
+    bool closed = false;
+    for (NSWindow* w in sender.windows)
+    {
+        if (![w isKindOfClass:RAPWindow.class] || (!w.visible && !w.miniaturized)) continue;
+        if (w.attachedSheet || w.sheetParent) return NSTerminateCancel;
+        [w performClose:nil];
+        if (w.visible || w.miniaturized) return NSTerminateCancel;
+        closed = true;
+    }
+    if (!closed) [sender stop:nil];
     return NSTerminateCancel;
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)note
@@ -1224,36 +1307,6 @@ namespace rap::cocoa
 static RAPWindow* handle(window* w)
 {
     return w ? static_cast<cocoa_window*>(w)->win : nil;
-}
-
-static void install_menu()
-{
-    auto* bar = [NSMenu new];
-    auto menu = [&](NSString* name)
-    {
-        auto* item = [bar addItemWithTitle:name action:nil keyEquivalent:@""];
-        item.submenu = [[NSMenu alloc] initWithTitle:name];
-        return item.submenu;
-    };
-    auto* name = NSProcessInfo.processInfo.processName;
-    auto* app = menu(name);
-    [app addItemWithTitle:[@"Hide " stringByAppendingString:name]
-                   action:@selector(hide:)
-            keyEquivalent:@"h"];
-    [app addItem:NSMenuItem.separatorItem];
-    [app addItemWithTitle:[@"Quit " stringByAppendingString:name]
-                   action:@selector(terminate:)
-            keyEquivalent:@"q"];
-    auto* file = menu(@"File");
-    [file addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
-    auto* edit = menu(@"Edit");
-    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
-    [edit addItem:NSMenuItem.separatorItem];
-    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
-    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
-    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
-    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
-    NSApp.mainMenu = bar;
 }
 
 class cocoa_backend final : public backend

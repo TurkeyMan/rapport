@@ -29,9 +29,16 @@ inline NSColor* native(const paint& p)
     if (auto* c = std::get_if<color>(&p)) return native(*c);
     if (auto* c = std::get_if<scheme_color>(&p))
     {
-        auto match = [NSAppearance.currentDrawingAppearance
-            bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]];
-        return native([match isEqual:NSAppearanceNameDarkAqua] ? c->dark : c->light);
+        // Attributed strings and table cells can outlive an appearance change.
+        const auto pair = *c;
+        return [NSColor
+              colorWithName:nil
+            dynamicProvider:^NSColor*(NSAppearance* appearance) {
+              auto match = [appearance bestMatchFromAppearancesWithNames:@[
+                  NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+              ]];
+              return native([match isEqual:NSAppearanceNameDarkAqua] ? pair.dark : pair.light);
+            }];
     }
     using enum theme_color;
     switch (std::get<theme_color>(p))

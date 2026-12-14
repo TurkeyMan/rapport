@@ -4,9 +4,14 @@
 {
 @public
     std::function<void()> invoke;
+    bool available;
 }
 @end
 @implementation RAPMenuItem
+- (BOOL)validateMenuItem:(NSMenuItem*)sender
+{
+    return available;
+}
 - (void)choose:(id)sender
 {
     if (auto f = invoke) f();
@@ -15,7 +20,32 @@
 
 namespace rap::cocoa
 {
-static NSMenu* make_menu(const menu& items)
+// Shared menus describe the primary modifier as Ctrl. On the Mac the
+// Find Next/Previous equivalents are Command-G and Shift-Command-G.
+static void equivalent(NSMenuItem* item, std::string_view hint)
+{
+    NSEventModifierFlags flags = 0;
+    if (hint.starts_with("Ctrl+"))
+    {
+        flags |= NSEventModifierFlagCommand;
+        hint.remove_prefix(5);
+    }
+    if (hint.starts_with("Shift+"))
+    {
+        flags |= NSEventModifierFlagShift;
+        hint.remove_prefix(6);
+    }
+    if (hint == "F3")
+    {
+        flags |= NSEventModifierFlagCommand;
+        hint = "G";
+    }
+    if (hint.size() != 1 || !flags) return;
+    item.keyEquivalent = str(std::string(hint)).lowercaseString;
+    item.keyEquivalentModifierMask = flags;
+}
+
+static NSMenu* make_menu(const menu& items, bool bar = false)
 {
     auto* result = [NSMenu new];
     result.autoenablesItems = NO;
@@ -31,10 +61,12 @@ static NSMenu* make_menu(const menu& items)
                                            keyEquivalent:@""];
         entry.target = entry;
         entry->invoke = item.action;
+        entry->available = item.enabled;
         entry.enabled = item.enabled;
+        if (bar) equivalent(entry, item.shortcut);
         entry.image = symbol(item.icon);
         if (item.checked.value_or(false)) entry.state = NSControlStateValueOn;
-        if (!item.children.empty()) entry.submenu = make_menu(item.children);
+        if (!item.children.empty()) entry.submenu = make_menu(item.children, bar);
         [result addItem:entry];
     }
     return result;
@@ -146,7 +178,10 @@ public:
     {
         if (s.actions.empty()) return view;
         auto* row = [NSStackView new];
-        row.spacing = 3;
+        row.spacing = 5;
+        // The action buttons live outside the field. Leave room for the
+        // search glyph, editable text and the clear button between them.
+        [view.widthAnchor constraintGreaterThanOrEqualToConstant:pixels(16_ch)].active = YES;
         row.alignment = NSLayoutAttributeCenterY;
         [row addArrangedSubview:view];
         [view setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];

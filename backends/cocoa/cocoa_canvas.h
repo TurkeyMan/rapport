@@ -50,6 +50,11 @@
     [super viewDidChangeBackingProperties];
     [self sizeChanged];
 }
+- (void)viewDidChangeEffectiveAppearance
+{
+    [super viewDidChangeEffectiveAppearance];
+    self.needsDisplay = YES;
+}
 - (void)drawRect:(NSRect)dirty
 {
     cocoa_painter p(self.scale);

@@ -282,7 +282,8 @@ struct menu_item
 using menu = std::vector<menu_item>;
 
 // One menu of a window's menu bar: "_File", and its items, built each time
-// it opens so they can show the app's current state.
+// it opens so they can show the app's current state. On macOS an empty
+// title adds items to the application menu, below About.
 struct menu_bar_item
 {
     std::string title;  // '_' marks the access key, as in menu_item::label
