@@ -62,10 +62,10 @@ build/bin/rapport-demo
 build/bin/rapport-canvas
 ```
 
-The preview covers these three examples and Tortilla's local Git workflows.
+The preview covers these three examples and Tortilla's Git workflows.
 It supports painted table cells, row checkboxes, outline views, search fields,
-menus, split views and document tabs. Drag and drop, printing and the full
-gallery are pending.
+menus, split views and document tabs. Tables support dragging rows and cell
+labels, and windows can accept files. Printing and the full gallery are pending.
 
 ## Known limitations
 

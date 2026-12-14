@@ -115,13 +115,17 @@ static NSImage* symbol(const icon& i)
     return name ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil;
 }
 
-static unsigned modifiers(NSEvent* event)
+static unsigned key_modifiers(NSEventModifierFlags m)
 {
-    auto m = event.modifierFlags;
     return (m & NSEventModifierFlagShift ? mod_shift : 0) |
            (m & NSEventModifierFlagControl ? mod_ctrl : 0) |
            (m & NSEventModifierFlagOption ? mod_alt : 0) |
            (m & NSEventModifierFlagCommand ? mod_meta : 0);
+}
+
+static unsigned modifiers(NSEvent* event)
+{
+    return key_modifiers(event.modifierFlags);
 }
 
 static key_event key_pressed(NSEvent* event)
@@ -549,10 +553,31 @@ private:
     std::function<void(bool)> fullscreenChanged;
     std::function<bool(const key_event&)> keyHandler;
     std::function<bool(key_event)> documentKey;
+    std::function<void(const std::vector<std::string>&)> filesDropped;
     BOOL dialog;
 }
 @end
 @implementation RAPWindow
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender
+{
+    return filesDropped && [sender.draggingPasteboard.types containsObject:NSPasteboardTypeFileURL]
+               ? NSDragOperationCopy
+               : NSDragOperationNone;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender
+{
+    auto dropped = filesDropped;
+    if (!dropped) return NO;
+    std::vector<std::string> paths;
+    for (NSURL* url in [sender.draggingPasteboard
+             readObjectsForClasses:@[ NSURL.class ]
+                           options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}])
+        if (url.isFileURL && url.fileSystemRepresentation)
+            paths.emplace_back(url.fileSystemRepresentation);
+    if (paths.empty()) return NO;
+    dropped(paths);
+    return YES;
+}
 - (void)finish:(dialog_role)role
 {
     if (self.sheetParent)
@@ -722,7 +747,7 @@ public:
         NSView* content = build(spec.content, true);
         if (spec.tabs)
         {
-            auto& docs = add<cocoa_documents>(*spec.tabs, stack(), *spec.tabs);
+            auto& docs = add<cocoa_documents>(*spec.tabs, stack(), *spec.tabs, this);
             win->documentKey = [&docs](key_event e) { return docs.handle(e); };
             auto* column = stack(true);
             [column addArrangedSubview:docs.view];
@@ -751,6 +776,7 @@ public:
         win->fullscreenChanged = {};
         win->keyHandler = {};
         win->documentKey = {};
+        win->filesDropped = {};
         close();
         widgets_.clear();
         [win close];
@@ -821,7 +847,14 @@ public:
     void on_finished(std::function<void(dialog_role)> f) override { win->finished = std::move(f); }
     void on_close_request(std::function<bool()> f) override { win->closing = std::move(f); }
     void on_destroyed(std::function<void()> f) override { destroyed_ = std::move(f); }
-    void on_files_dropped(std::function<void(const std::vector<std::string>&)>) override {}
+    void on_files_dropped(std::function<void(const std::vector<std::string>&)> f) override
+    {
+        win->filesDropped = std::move(f);
+        if (win->filesDropped)
+            [win registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+        else
+            [win unregisterDraggedTypes];
+    }
     void busy_changed(bool) override {}
     RAPWindow* win;
 
@@ -1261,7 +1294,9 @@ public:
         {
             if (!quitting) [NSApp run];
         }
-        return code;
+        // A startup prompt can run its own loop before the main window.
+        quitting = false;
+        return std::exchange(code, 0);
     }
     void quit(int status) override
     {

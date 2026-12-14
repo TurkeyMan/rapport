@@ -1,6 +1,111 @@
 #include "../common/document_tabs.h"
 #include "../common/stack_pages.h"
 
+// A segmented control normally tracks until mouse-up itself. Track the tab
+// instead so a release can also land on a different window's strip.
+@interface RAPDocumentStrip : NSSegmentedControl
+{
+@public
+    doc_tabs::state* tabs;
+    rap::window* owner;
+    std::function<void()> refresh;
+}
+@end
+
+@implementation RAPDocumentStrip
+- (int)indexAt:(NSPoint)point
+{
+    if (!self.segmentCount || !NSPointInRect(point, self.bounds)) return -1;
+    return int(point.x * self.segmentCount / NSWidth(self.bounds));
+}
+- (NSMenu*)menuForEvent:(NSEvent*)event
+{
+    int i = [self indexAt:[self convertPoint:event.locationInWindow fromView:nil]];
+    return tabs ? make_menu(tabs->context_menu(i)) : nil;
+}
+- (void)mouseDown:(NSEvent*)event
+{
+    NSPoint start = [self convertPoint:event.locationInWindow fromView:nil];
+    int from = [self indexAt:start];
+    if (!tabs || from < 0 || from >= tabs->count()) return;
+    std::string id = tabs->tabs[from].id;
+    bool dragging = false;
+    while (tabs)
+    {
+        NSEvent* next =
+            [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged |
+                                               NSEventMaskLeftMouseUp | NSEventMaskKeyDown];
+        if (!next || !tabs || next.type == NSEventTypeKeyDown)
+        {
+            if (dragging) [NSCursor.arrowCursor set];
+            if (tabs) self.selectedSegment = tabs->current;
+            return;
+        }
+        NSPoint point = [self convertPoint:next.locationInWindow fromView:nil];
+        if ((from = tabs->index_of(id)) < 0) return;
+        if (hypot(point.x - start.x, point.y - start.y) >= 4) dragging = true;
+        int to = [self indexAt:point];
+        if (next.type != NSEventTypeLeftMouseUp)
+        {
+            if (dragging)
+            {
+                [NSCursor.closedHandCursor set];
+                self.selectedSegment = to >= 0 ? to : tabs->current;
+            }
+            continue;
+        }
+        self.selectedSegment = tabs->current;
+        if (!dragging)
+        {
+            if (to == from)
+            {
+                self.selectedSegment = from;
+                tabs->picked(from);
+            }
+            return;
+        }
+        [NSCursor.arrowCursor set];
+        NSPoint screen = [self.window convertPointToScreen:next.locationInWindow];
+        NSInteger number = [NSWindow windowNumberAtPoint:screen belowWindowWithWindowNumber:0];
+        auto* target = [NSApp windowWithWindowNumber:number];
+        if (target && target != self.window)
+        {
+            NSPoint p = [target convertPointFromScreen:screen];
+            NSView* hit = [target.contentView hitTest:p];
+            while (hit && ![hit isKindOfClass:RAPDocumentStrip.class]) hit = hit.superview;
+            if (auto* other = (RAPDocumentStrip*)hit;
+                other && other->tabs && tabs->same_group(*other->tabs))
+            {
+                NSPoint at = [other convertPoint:p fromView:nil];
+                int index = int(at.x * other.segmentCount / NSWidth(other.bounds) + 0.5);
+                other->tabs->received(tabs->transfer_of(from, index, owner));
+                return;
+            }
+        }
+        auto frame = self.window.frame;
+        NSRect row = [self.window convertRectToScreen:[self convertRect:self.bounds toView:nil]];
+        if (tabs->on_detach &&
+            doc_tabs::past_tear(screen.x, screen.y, NSMinY(row), NSMaxY(row), NSMinX(frame),
+                                NSMaxX(frame), doc_tabs::tear_distance))
+        {
+            point_f where{float(screen.x),
+                          float(NSMaxY(NSScreen.screens.firstObject.frame) - screen.y)};
+            if (auto* made = tabs->detach_asked(from, where)) made->show();
+            return;
+        }
+        if (to < 0)
+            to = std::clamp(int(point.x * self.segmentCount / NSWidth(self.bounds)), 0,
+                            tabs->count() - 1);
+        if (tabs->move(from, to))
+        {
+            refresh();
+            tabs->reordered(to);
+        }
+        return;
+    }
+}
+@end
+
 namespace rap::cocoa
 {
 using widget_list = std::vector<std::unique_ptr<widget>>;
@@ -197,9 +302,12 @@ private:
 class cocoa_documents final : public control<document_tabs, NSStackView>
 {
 public:
-    cocoa_documents(NSStackView* v, const spec::document_tabs& s)
+    cocoa_documents(NSStackView* v, const spec::document_tabs& s, rap::window* owner)
         : control(v)
     {
+        strip->tabs = &state;
+        strip->owner = owner;
+        strip->refresh = [this] { refresh(); };
         for (auto& t : s.items) state.insert(-1, t);
         if (int i = state.index_of(s.current); i >= 0) state.current = i;
         auto button = [&](NSString* name, NSString* tip, RAPAction* a)
@@ -224,6 +332,11 @@ public:
         strip.segmentStyle = NSSegmentStyleSeparated;
         connect(strip, [this] { state.picked(int(strip.selectedSegment)); });
         refresh();
+    }
+    ~cocoa_documents()
+    {
+        strip->tabs = nullptr;
+        strip->refresh = {};
     }
     bool handle(key_event e)
     {
@@ -296,7 +409,7 @@ private:
         strip.selectedSegment = state.current;
     }
     doc_tabs::state state;
-    NSSegmentedControl* strip = [NSSegmentedControl new];
+    RAPDocumentStrip* strip = [RAPDocumentStrip new];
     RAPAction* close = [RAPAction new];
     RAPAction* plus = [RAPAction new];
 };

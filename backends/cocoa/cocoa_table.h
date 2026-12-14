@@ -16,10 +16,27 @@
 }
 @end
 
+static NSPasteboardType const rowType = @"org.rapport.rows";
+
+static NSPasteboardType dragType(const std::string& mime)
+{
+    if (mime == "text/plain") return NSPasteboardTypeString;
+    return [UTType typeWithMIMEType:str(mime)].identifier ?: str(mime);
+}
+
 @interface RAPTable : NSObject <NSTableViewDataSource, NSTableViewDelegate>
 {
 @public
     list_model* model;
+    bool reorderable;
+    unsigned copyKeys;
+    list::reorder_fn reorder;
+    list::reorder_copy_fn reorderCopy;
+    list::cell_drag cellDrag;
+    list::drag_out outgoing;
+    list::drop_in incoming;
+    std::optional<list::cell_drag_start> label;
+    std::vector<size_t> dragged;
     std::vector<rap::column> columns;
     bool soft, selectable, checkboxes;
     std::function<void()> selectionChanged;
@@ -113,6 +130,116 @@
 @end
 
 @implementation RAPTable
+// One pasteboard item for the whole selection. Keep row indexes local to
+// this table. Other windows and processes see only the formats offered by
+// the application, never indexes supplied by another process.
+- (id<NSPasteboardWriting>)tableView:(NSTableView*)table pasteboardWriterForRow:(NSInteger)row
+{
+    if (!model || row < 0 || size_t(row) >= model->row_count()) return nil;
+    NSIndexSet* rows = table.selectedRowIndexes;
+    if (label || ![rows containsIndex:row]) rows = [NSIndexSet indexSetWithIndex:row];
+    if (row != rows.firstIndex) return nil;
+    dragged.clear();
+    for (NSUInteger i = rows.firstIndex; i != NSNotFound; i = [rows indexGreaterThanIndex:i])
+        dragged.push_back(i);
+    auto* item = [NSPasteboardItem new];
+    if (label || (reorderable && (reorder || reorderCopy)))
+        [item setString:label ? str(label->label) : @"" forType:rowType];
+    if (!label && outgoing.begin)
+        if (auto offer = outgoing.begin(dragged))
+            for (auto& [mime, bytes] : offer->formats)
+                [item setData:[NSData dataWithBytes:bytes.data() length:bytes.size()]
+                      forType:dragType(mime)];
+    return item.types.count ? item : nil;
+}
+
+- (void)tableView:(NSTableView*)table
+    draggingSession:(NSDraggingSession*)session
+       endedAtPoint:(NSPoint)point
+          operation:(NSDragOperation)operation
+{
+    dragged.clear();
+    label.reset();
+}
+
+- (NSDragOperation)tableView:(NSTableView*)table
+                        drag:(id<NSDraggingInfo>)info
+                         row:(NSInteger)row
+                   operation:(NSTableViewDropOperation)op
+                      accept:(BOOL)accept
+{
+    if (!model) return NSDragOperationNone;
+    const size_t count = model->row_count();
+    bool local = info.draggingSource == table;
+    if (local && (dragged.empty() || dragged.back() >= count)) return NSDragOperationNone;
+    NSPoint point = [table convertPoint:info.draggingLocation fromView:nil];
+    if (local && label)
+    {
+        row = [table rowAtPoint:point];
+        if (row < 0 || size_t(row) >= count || !cellDrag.drop ||
+            (cellDrag.can_drop && !cellDrag.can_drop(dragged.front(), row, label->data)))
+            return NSDragOperationNone;
+        if (accept)
+        {
+            auto drop = cellDrag.drop;
+            drop(dragged.front(), row, std::string(label->data));
+        }
+        else
+            [table setDropRow:row dropOperation:NSTableViewDropOn];
+        return NSDragOperationMove;
+    }
+    // AppKit suggests dropping on the row in its middle third. For a
+    // sequence of commits the destination is always an insertion point.
+    if (row < 0 || size_t(row) > count) return NSDragOperationNone;
+    if (op == NSTableViewDropOn && size_t(row) < count && point.y >= NSMidY([table rectOfRow:row]))
+        ++row;
+    if (!accept) [table setDropRow:row dropOperation:NSTableViewDropAbove];
+    if (local)
+    {
+        if (!reorderable || (!reorder && !reorderCopy)) return NSDragOperationNone;
+        bool copy = reorderCopy && copyKeys &&
+                    (key_modifiers(NSEvent.modifierFlags) & copyKeys) == copyKeys;
+        if (accept)
+        {
+            auto rows = dragged;
+            bool ok = reorderCopy
+                          ? reorderCopy(rows, row, copy ? drop_action::copy : drop_action::move)
+                          : reorder(rows, row);
+            if (!ok) return NSDragOperationNone;
+        }
+        return copy ? NSDragOperationCopy : NSDragOperationMove;
+    }
+    if (!incoming.drop) return NSDragOperationNone;
+    for (auto& type : incoming.types)
+    {
+        NSPasteboardType native = dragType(type);
+        if (![info.draggingPasteboard.types containsObject:native]) continue;
+        if (incoming.can_drop && !incoming.can_drop(row, type)) return NSDragOperationNone;
+        if (accept)
+        {
+            NSData* bytes = [info.draggingPasteboard dataForType:native];
+            if (!bytes ||
+                !incoming.drop(row, type, std::string((const char*)bytes.bytes, bytes.length)))
+                return NSDragOperationNone;
+        }
+        return NSDragOperationCopy;
+    }
+    return NSDragOperationNone;
+}
+- (NSDragOperation)tableView:(NSTableView*)table
+                validateDrop:(id<NSDraggingInfo>)info
+                 proposedRow:(NSInteger)row
+       proposedDropOperation:(NSTableViewDropOperation)op
+{
+    return [self tableView:table drag:info row:row operation:op accept:NO];
+}
+- (BOOL)tableView:(NSTableView*)table
+       acceptDrop:(id<NSDraggingInfo>)info
+              row:(NSInteger)row
+    dropOperation:(NSTableViewDropOperation)op
+{
+    return [self tableView:table drag:info row:row operation:op accept:YES] != NSDragOperationNone;
+}
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)table
 {
     return model ? model->row_count() : 0;
@@ -193,6 +320,26 @@
 @interface RAPList : NSTableView
 @end
 @implementation RAPList
+- (void)mouseDown:(NSEvent*)event
+{
+    auto* source = (RAPTable*)self.dataSource;
+    if (source && source->cellDrag.begin)
+    {
+        source->label.reset();
+        NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+        NSInteger row = [self rowAtPoint:p], col = [self columnAtPoint:p];
+        if (row >= 0 && col >= 0)
+        {
+            auto rect = [self frameOfCellAtColumn:col row:row];
+            source->label =
+                source->cellDrag.begin(row, self.tableColumns[col].identifier.integerValue,
+                                       {float(p.x - rect.origin.x), float(p.y - rect.origin.y)});
+            if (source->label && self.numberOfSelectedRows > 1)
+                [self selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+        }
+    }
+    [super mouseDown:event];
+}
 - (NSMenu*)menuForEvent:(NSEvent*)event
 {
     auto* source = (RAPTable*)self.dataSource;
@@ -303,6 +450,7 @@ public:
     void focus() override { [table.window makeFirstResponder:table]; }
     void model_reset() override
     {
+        source->dragged.clear();
         // A reset can put an entirely different item at the selected index.
         if (source->model && table.selectedRow >= 0) [table deselectAll:nil];
         [table reloadData];
@@ -426,14 +574,53 @@ public:
     {
         source->cellMenu = std::move(f);
     }
-    void on_reorder(reorder_fn) override {}
-    void on_reorder_or_copy(reorder_copy_fn, unsigned) override {}
-    void set_reorderable(bool) override {}
-    void on_cell_drag(cell_drag) override {}
-    void on_drag_out(drag_out) override {}
-    void on_drop_in(drop_in) override {}
+    void on_reorder(reorder_fn f) override
+    {
+        source->reorder = std::move(f);
+        set_reorderable(bool(source->reorder));
+    }
+    void on_reorder_or_copy(reorder_copy_fn f, unsigned keys) override
+    {
+        source->reorderCopy = std::move(f);
+        source->copyKeys = keys;
+        set_reorderable(bool(source->reorderCopy));
+    }
+    void set_reorderable(bool enabled) override
+    {
+        source->reorderable = enabled;
+        update_drag();
+    }
+    void on_cell_drag(cell_drag f) override
+    {
+        source->cellDrag = std::move(f);
+        update_drag();
+    }
+    void on_drag_out(drag_out f) override
+    {
+        source->outgoing = std::move(f);
+        update_drag();
+    }
+    void on_drop_in(drop_in f) override
+    {
+        source->incoming = std::move(f);
+        update_drag();
+    }
 
 private:
+    void update_drag()
+    {
+        auto* types = [NSMutableArray array];
+        if (source->reorderable || source->cellDrag.begin) [types addObject:rowType];
+        for (auto& type : source->incoming.types) [types addObject:dragType(type)];
+        [table registerForDraggedTypes:types];
+        NSDragOperation external =
+            source->outgoing.begin ? NSDragOperationCopy : NSDragOperationNone;
+        [table setDraggingSourceOperationMask:external forLocal:NO];
+        [table setDraggingSourceOperationMask:NSDragOperationMove | external |
+                                              (source->reorderCopy ? NSDragOperationCopy
+                                                                   : NSDragOperationNone)
+                                     forLocal:YES];
+    }
     NSTableView* table = [RAPList new];
     RAPTable* source = [RAPTable new];
     std::vector<NSTableColumn*> columns;
