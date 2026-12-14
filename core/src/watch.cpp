@@ -1,5 +1,5 @@
-// rap::sys::directory_watch: ReadDirectoryChangesW on Windows, inotify on
-// Linux, each on a thread of its own, with the same coalescing of a file's
+// rap::sys::directory_watch: ReadDirectoryChangesW on Windows, FSEvents on
+// macOS, inotify on Linux, with the same coalescing of a file's
 // events over the settle delay.
 
 #include "rapport/sys.h"
@@ -11,6 +11,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
 #else
 #include <poll.h>
 #include <sys/inotify.h>
@@ -266,6 +269,104 @@ directory_watch::start(const fs::path& folder, const watch_options& options, std
     return std::unique_ptr<directory_watch>(new directory_watch(std::move(i)));
 }
 
+#elif defined(__APPLE__)
+
+struct directory_watch::impl
+{
+    fs::path root;
+    bool recursive;
+    dispatcher events;
+    dispatch_queue_t queue = dispatch_queue_create("rapport.watch", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+    FSEventStreamRef stream = nullptr;
+    bool started = false;
+
+    impl(const watch_options& options, std::function<void(watch_batch)> changed)
+        : recursive(options.recursive), events{coalescer(options.settle), options.settle, std::move(changed)}
+    {
+        dispatch_queue_set_specific(queue, this, this, nullptr);
+        dispatch_set_context(timer, this);
+        dispatch_source_set_event_handler_f(timer, [](void* context) {
+            auto& self = *static_cast<impl*>(context);
+            self.events.due();
+            self.schedule();
+        });
+        dispatch_resume(timer);
+    }
+
+    void schedule()
+    {
+        const int ms = events.timeout_ms();
+        if (ms >= 0)
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, int64_t(ms + 1) * NSEC_PER_MSEC),
+                                      DISPATCH_TIME_FOREVER, 0);
+    }
+
+    ~impl()
+    {
+        if (stream)
+        {
+            if (started) FSEventStreamStop(stream);
+            FSEventStreamInvalidate(stream);
+        }
+        dispatch_source_cancel(timer);
+        // Finish in-flight callbacks before freeing their context.
+        dispatch_sync_f(queue, nullptr, [](void*) {});
+        if (stream) FSEventStreamRelease(stream);
+        dispatch_release(timer);
+        dispatch_release(queue);
+    }
+
+    static void receive(ConstFSEventStreamRef, void* context, size_t count, void* paths,
+                        const FSEventStreamEventFlags flags[], const FSEventStreamEventId[])
+    {
+        auto& self = *static_cast<impl*>(context);
+        watch_batch batch;
+        for (size_t n = 0; n < count; ++n)
+        {
+            if (flags[n] & kFSEventStreamEventFlagMustScanSubDirs) batch.overflow = true;
+            fs::path path(static_cast<char**>(paths)[n]);
+            if (!self.recursive && path.parent_path() != self.root) continue;
+            auto what = kind::modified;
+            if (flags[n] & kFSEventStreamEventFlagItemRemoved) what = kind::removed;
+            // FSEvents reports each end of a rename independently.
+            else if (flags[n] & kFSEventStreamEventFlagItemRenamed)
+            {
+                std::error_code ec;
+                what = fs::exists(fs::symlink_status(path, ec)) ? kind::added : kind::removed;
+            }
+            else if (flags[n] & kFSEventStreamEventFlagItemCreated) what = kind::added;
+            batch.events.push_back({what, std::move(path), {}});
+        }
+        self.events.deliver(std::move(batch.events), batch.overflow);
+        self.schedule();
+    }
+};
+
+std::expected<std::unique_ptr<directory_watch>, std::string>
+directory_watch::start(const fs::path& folder, const watch_options& options,
+                       std::function<void(watch_batch)> changed)
+{
+    auto i = std::make_unique<impl>(options, std::move(changed));
+    std::error_code ec;
+    i->root = fs::canonical(folder, ec);
+    if (ec || !fs::is_directory(i->root, ec)) return std::unexpected("can't watch " + folder.string());
+    CFStringRef path = CFStringCreateWithFileSystemRepresentation(nullptr, i->root.c_str());
+    if (!path) return std::unexpected("invalid path " + folder.string());
+    const void* paths[] = {path};
+    CFArrayRef roots = CFArrayCreate(nullptr, paths, 1, &kCFTypeArrayCallBacks);
+    FSEventStreamContext context{0, i.get(), nullptr, nullptr, nullptr};
+    i->stream = FSEventStreamCreate(nullptr, impl::receive, &context, roots, kFSEventStreamEventIdSinceNow,
+                                    0, kFSEventStreamCreateFlagFileEvents);
+    CFRelease(roots);
+    CFRelease(path);
+    if (!i->stream) return std::unexpected("can't create FSEvents stream");
+    FSEventStreamSetDispatchQueue(i->stream, i->queue);
+    i->started = FSEventStreamStart(i->stream);
+    if (!i->started) return std::unexpected("can't start FSEvents for " + folder.string());
+    return std::unique_ptr<directory_watch>(new directory_watch(std::move(i)));
+}
+
 #else
 
 struct directory_watch::impl
@@ -396,7 +497,11 @@ directory_watch::directory_watch(std::unique_ptr<impl> i)
 
 directory_watch::~directory_watch()
 {
+#ifdef __APPLE__
+    if (dispatch_get_specific(impl_.get()))
+#else
     if (impl_->thread.get_id() == std::this_thread::get_id())
+#endif
     {
         std::fputs("rapport: directory_watch destroyed from its own callback; destroy it on another thread\n", stderr);
         std::fflush(stderr);

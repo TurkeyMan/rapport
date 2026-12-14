@@ -26,13 +26,18 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#include <pthread/qos.h>
+#else
+#include <sys/syscall.h>
 #include "gio_internal.h"
-
 extern char** environ;
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -80,6 +85,7 @@ std::FILE* fopen(const fs::path& path, const char* mode)
 #endif
 }
 
+#ifndef __APPLE__
 #ifndef _WIN32
 namespace
 {
@@ -198,6 +204,8 @@ std::expected<void, std::string> move_to_trash(const std::vector<fs::path>& path
 #endif
 }
 
+#endif  // !__APPLE__
+
 // -- locations ----------------------------------------------------------------
 
 fs::path executable_path()
@@ -214,6 +222,13 @@ fs::path executable_path()
         }
         buf.resize(buf.size() * 2);
     }
+#elif defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buf(size);
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
+    std::error_code ec;
+    return fs::canonical(buf.data(), ec);
 #else
     std::error_code ec;
     fs::path p = fs::read_symlink("/proc/self/exe", ec);
@@ -279,6 +294,10 @@ fs::path data_dir(std::string_view app)
 
 // -- language -----------------------------------------------------------------
 
+#ifdef __APPLE__
+std::vector<std::string> preferred_languages();  // macos.mm
+#endif
+
 std::vector<std::string> ui_languages()
 {
     std::vector<std::string> out;
@@ -323,6 +342,9 @@ std::vector<std::string> ui_languages()
             list = colon == std::string_view::npos ? std::string_view() : list.substr(colon + 1);
         }
     add(tag_of(locale));
+#ifdef __APPLE__
+    if (out.empty()) return preferred_languages();
+#endif
 #endif
     return out;
 }
@@ -392,6 +414,10 @@ std::vector<fs::path> library_search_path()
     wchar_t sys[MAX_PATH];
     if (UINT n = GetSystemDirectoryW(sys, MAX_PATH); n && n < MAX_PATH)
         dirs.emplace_back(std::wstring(sys, n));
+#elif defined(__APPLE__)
+    dirs.emplace_back("/usr/lib");
+    dirs.emplace_back("/usr/local/lib");
+    dirs.emplace_back("/opt/homebrew/lib");
 #else
     // The loader's own list for this process: LD_LIBRARY_PATH, the
     // executable's RPATH/RUNPATH, the system defaults.
@@ -651,6 +677,9 @@ process::start(std::string_view program, std::span<const std::string> args, cons
     cargv.push_back(nullptr);
 
     std::vector<std::string> env;
+#ifdef __APPLE__
+    char** environ = *_NSGetEnviron();
+#endif
     for (char** e = environ; *e; ++e)
     {
         std::string_view entry(*e);
@@ -673,10 +702,16 @@ process::start(std::string_view program, std::span<const std::string> args, cons
         posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
     else
         posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    short flags = POSIX_SPAWN_SETPGROUP;
+#ifdef __APPLE__
+    if (!opt.dir.empty()) posix_spawn_file_actions_addchdir(&fa, opt.dir.c_str());
+    flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#else
     if (!opt.dir.empty()) posix_spawn_file_actions_addchdir_np(&fa, opt.dir.c_str());
+#endif
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setflags(&attr, flags);
     posix_spawnattr_setpgroup(&attr, 0);
     pid_t pid = -1;
     const int rc = posix_spawnp(&pid, cargv[0], &fa, &attr, cargv.data(), cenv.data());
@@ -945,6 +980,8 @@ void lower_thread_priority()
 {
 #ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #else
     setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 10);
 #endif
@@ -956,6 +993,8 @@ std::size_t available_memory()
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
     return GlobalMemoryStatusEx(&status) ? std::size_t(status.ullAvailPhys) : 0;
+#elif defined(__APPLE__)
+    return 0;  // No MemAvailable estimate.
 #else
     std::size_t available = 0;
     if (std::FILE* f = std::fopen("/proc/meminfo", "r"))
@@ -1030,6 +1069,26 @@ bool reveal(const fs::path& p)
 {
     return shell_execute(nullptr, L"explorer.exe",
                          L"/select,\"" + fs::absolute(p).make_preferred().wstring() + L"\"");
+}
+
+#elif defined(__APPLE__)
+
+bool open_path(const fs::path& p)
+{
+    return launch::spawn_detached({"/usr/bin/open", "--", fs::absolute(p).string()});
+}
+
+bool open_url(std::string_view url)
+{
+    return launch::spawn_detached({"/usr/bin/open", "--", std::string(url)});
+}
+
+bool open_with_available() { return false; }
+bool open_with(const fs::path&) { return false; }
+
+bool reveal(const fs::path& p)
+{
+    return launch::spawn_detached({"/usr/bin/open", "-R", "--", fs::absolute(p).string()});
 }
 
 #else
