@@ -1023,7 +1023,8 @@ private:
     NSView* make(const node& n, const spec::group& s, bool)
     {
         auto* box = [NSBox new];
-        box.title = title(s.title);
+        box.titlePosition = NSNoTitle;
+        box.contentViewMargins = NSMakeSize(14, 12);
         auto* content = build(s.content.front(), true);
         // A fixed-width field should not force every sibling group to that width.
         pin(content, box.contentView, 0, !pixels(s.content.front().common.width));
@@ -1032,14 +1033,22 @@ private:
                                                    2 * box.contentViewMargins.width];
         width.priority = NSLayoutPriorityDefaultHigh;
         width.active = YES;
-        // NSBox can collapse below its title when a sibling takes spare space.
-        auto* minimum = [box.heightAnchor
-            constraintGreaterThanOrEqualToConstant:content.fittingSize.height +
-                                                   NSHeight(box.titleRect) +
-                                                   2 * box.contentViewMargins.height];
-        minimum.priority = NSLayoutPriorityDefaultHigh;
-        minimum.active = YES;
-        return add<control<widget>>(n, box).view;
+        auto* height = [box.heightAnchor
+            constraintGreaterThanOrEqualToAnchor:content.heightAnchor
+                                        constant:2 * box.contentViewMargins.height];
+        height.active = YES;
+        if (s.title.empty()) return add<control<widget>>(n, box).view;
+
+        // Keep the section heading clear of the rounded top of the box.
+        auto* section = stack(true);
+        section.spacing = 6;
+        auto* heading = [NSTextField labelWithString:title(s.title)];
+        heading.font = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
+        [box setAccessibilityTitleUIElement:heading];
+        [section addArrangedSubview:heading];
+        [section addArrangedSubview:box];
+        [box.widthAnchor constraintEqualToAnchor:section.widthAnchor].active = YES;
+        return add<control<widget>>(n, section).view;
     }
     NSView* make(const node& n, const spec::stack& s, bool)
     {
@@ -1215,6 +1224,13 @@ private:
             if (!split.vertical && std::holds_alternative<spec::tabs>(pane.spec))
                 [split setHoldingPriority:400 forSubviewAtIndex:split.arrangedSubviews.count - 1];
             auto* dimension = split.vertical ? child.widthAnchor : child.heightAnchor;
+            // Give the extra space to the stretching pane until the divider is dragged.
+            if (!split.vertical && !pane.common.stretch && !pixels(pane.common.height))
+            {
+                auto* fit = [dimension constraintEqualToConstant:child.fittingSize.height];
+                fit.priority = 200;
+                fit.active = YES;
+            }
             // Keep enough space for at least a header and a few rows.
             [dimension constraintGreaterThanOrEqualToConstant:96].active = YES;
         }
@@ -1235,26 +1251,56 @@ private:
     NSView* make(const node& n, const spec::form& s, bool)
     {
         auto* grid = [NSGridView new];
-        grid.rowSpacing = 8;
+        grid.rowSpacing = 12;
+        grid.yPlacement = NSGridCellPlacementCenter;
         grid.columnSpacing = 10;
         for (size_t i = 0; i < s.fields.size(); ++i)
         {
-            NSView* label = i < s.label_widgets.size() && s.label_widgets[i]
-                                ? build(*s.label_widgets[i], false)
-                                : [NSTextField labelWithString:title(s.labels[i])];
-            auto* row = [grid addRowWithViews:@[ label, build(s.fields[i], false) ]];
+            bool has_widget = i < s.label_widgets.size() && s.label_widgets[i];
+            NSView* label = has_widget ? build(*s.label_widgets[i], false)
+                                       : [NSTextField labelWithString:title(s.labels[i])];
+            auto* field = build(s.fields[i], false);
+            auto* row = [grid addRowWithViews:@[ label, field ]];
             row.hidden = !s.fields[i].common.visible;
+
+            // Explanatory text below a control occupies an unlabelled row.
+            auto* text = std::get_if<spec::label>(&s.fields[i].spec);
+            if (!text || has_widget || !s.labels[i].empty()) continue;
+            if (text->link)
+                [grid cellForView:field].xPlacement = NSGridCellPlacementLeading;
+            else
+            {
+                auto* help = (NSTextField*)field;
+                help.textColor = NSColor.secondaryLabelColor;
+                help.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+            }
         }
         CGFloat width = 0;
         for (NSUInteger i = 0; i < s.fields.size(); ++i)
             width = MAX(width, [grid cellAtColumnIndex:0 rowIndex:i].contentView.fittingSize.width);
-        [grid columnAtIndex:0].width = width;
-        [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+        auto* labels = [grid columnAtIndex:0];
+        if (!s.align_group.empty())
+        {
+            // Lazy pages can add wider labels after the first form was built.
+            auto* key = str(s.align_group);
+            auto* columns = form_groups_[key];
+            if (!columns)
+            {
+                columns = [NSHashTable weakObjectsHashTable];
+                form_groups_[key] = columns;
+            }
+            for (NSGridColumn* column in columns) width = MAX(width, column.width);
+            for (NSGridColumn* column in columns) column.width = width;
+            [columns addObject:labels];
+        }
+        labels.width = width;
+        labels.xPlacement = NSGridCellPlacementTrailing;
         [grid columnAtIndex:1].xPlacement = NSGridCellPlacementFill;
         for (size_t i = 0; i < s.fields.size(); ++i)
             if (pixels(s.fields[i].common.width))
                 [grid cellAtColumnIndex:1 rowIndex:i].xPlacement = NSGridCellPlacementLeading;
-        [grid setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+        // Let controls keep their intrinsic height when the form grows new rows.
+        [grid setContentHuggingPriority:NSLayoutPriorityDefaultLow
                          forOrientation:NSLayoutConstraintOrientationVertical];
         if (n.common.handle) add<control<widget>>(n, grid);
         return grid;
@@ -1290,6 +1336,8 @@ private:
     build_sink& sink_;
     float row_height_;
     __weak NSWindow* parent_ = nil;
+    NSMutableDictionary<NSString*, NSHashTable<NSGridColumn*>*>* form_groups_ =
+        [NSMutableDictionary new];
     widget_list widgets_;
     widget_list* owner_ = &widgets_;
     std::function<void()> destroyed_;

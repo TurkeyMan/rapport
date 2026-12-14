@@ -197,6 +197,11 @@ public:
         pages.resize(count);
         for (int i = 0; i < count; ++i)
             if (!lazy[i]) pages[i] = build_(s.pages[i]);
+        if (s.sidebar)
+        {
+            v.alignment = NSLayoutAttributeCenterX;
+            v.spacing = 18;
+        }
         [v addArrangedSubview:strip];
         [v addArrangedSubview:host];
         [host.widthAnchor constraintEqualToAnchor:v.widthAnchor].active = YES;
