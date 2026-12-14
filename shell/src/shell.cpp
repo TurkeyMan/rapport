@@ -86,7 +86,7 @@ bool launch(const std::filesystem::path& program, const std::vector<std::string>
     if (working_dir.empty() && !program.empty() && program == host_executable())
     {
         const auto app = program.parent_path().parent_path().parent_path();
-        argv = {"/usr/bin/open", "-n", "-g", app.string(), "--args"};
+        argv = {"/usr/bin/open", "-n", app.string(), "--args"};
     }
 #endif
     argv.insert(argv.end(), args.begin(), args.end());

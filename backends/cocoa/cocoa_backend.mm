@@ -853,7 +853,9 @@ public:
     {
         if (win.miniaturized) [win deminiaturize:nil];
         show();
-        if (!getenv("RAPPORT_NO_ACTIVATE")) [NSApp activate];
+        // A forwarded request reaches an existing window while the file
+        // manager is still active. A cooperative activate can leave it behind.
+        if (!getenv("RAPPORT_NO_ACTIVATE")) [NSApp activateIgnoringOtherApps:YES];
     }
     void close() override
     {
