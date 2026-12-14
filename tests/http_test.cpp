@@ -193,6 +193,11 @@ private:
         {
             socket_t c = ::accept(listener_, nullptr, nullptr);
             if (c == INVALID_SOCKET) continue;
+#ifdef SO_NOSIGPIPE
+            // The timeout and cancellation tests can close the client before we reply.
+            const int on = 1;
+            ::setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
             std::string request;
             char buf[4096];
             while (request.find("\r\n\r\n") == std::string::npos)

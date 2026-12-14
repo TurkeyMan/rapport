@@ -280,7 +280,7 @@ detection detect(const load_options& opts)
 #if defined(_WIN32)
     d.preference = {"win32", "qt6"};
 #elif defined(__APPLE__)
-    d.preference = {"cocoa", "qt6"};
+    d.preference = {"cocoa"};
 #else
     // XDG_CURRENT_DESKTOP is a colon-separated list, most specific first
     // (e.g. "ubuntu:GNOME"). Older sessions only set the others.
@@ -330,6 +330,10 @@ std::expected<std::unique_ptr<ui>, std::string> ui::load(int& argc, char** argv,
 
     for (auto& name : det.preference)
     {
+#ifdef __APPLE__
+        // An explicit override must not load a leftover Qt plugin either.
+        if (name == "qt6") return std::unexpected("rapport: Qt is unavailable on macOS\n");
+#endif
         if (auto it = builtins().find(name); it != builtins().end())
         {
             if (rap::backend* b = it->second(abi_version, &argc, argv, opts.look))

@@ -73,7 +73,11 @@ endif()
 
 # Backends skip themselves (with a status message) when their toolkit is
 # missing; set RAPPORT_REQUIRE_BACKENDS to make that an error instead.
-foreach(backend null gtk3 gtk4 qt6 win32)
+set(backends null gtk3 gtk4 qt6 win32)
+if(APPLE)
+    set(backends null)
+endif()
+foreach(backend IN LISTS backends)
     string(TOUPPER ${backend} upper)
     option(RAPPORT_BACKEND_${upper} "Build the ${backend} backend" ON)
     if(RAPPORT_BACKEND_${upper})
