@@ -1,6 +1,6 @@
 // rap::sys: the few OS services an application needs beside its UI, with
-// one API on Linux and Windows. Standard C++ plus the OS; no toolkit, no
-// foundation library. Strings are UTF-8 everywhere; paths are
+// one API on Linux, macOS and Windows. Standard C++ and OS services,
+// independent of the UI toolkit. Strings are UTF-8 everywhere. Paths are
 // std::filesystem::path (wide on Windows, converted at the edges here).
 //
 // Part of librapport but independent of the backend: callable before a Ui is
@@ -48,7 +48,7 @@ std::FILE* fopen(const std::filesystem::path&, const char* mode);
 
 // Moves files or folders to the desktop's trash, where the user can restore
 // them: the Recycle Bin on Windows (silently; a drive without one deletes
-// for good, as Explorer's own silent delete does); on Linux the freedesktop
+// for good, as Explorer's own silent delete does), Trash on macOS, the Linux
 // trash every file manager shares ($XDG_DATA_HOME/Trash, or .Trash-<uid> at
 // the top of another filesystem). Stops at the first that fails.
 std::expected<void, std::string> move_to_trash(const std::vector<std::filesystem::path>&);
@@ -70,8 +70,8 @@ std::filesystem::path data_dir(std::string_view app);
 
 // The user's languages for the UI, most preferred first, as BCP 47 tags
 // ("de-AT", "en-US"): Windows' preferred UI languages; elsewhere LANGUAGE,
-// then LC_ALL, LC_MESSAGES and LANG ("C" and "POSIX" are none). Empty when
-// nothing says.
+// then LC_ALL, LC_MESSAGES and LANG ("C" and "POSIX" are none). On macOS,
+// fall back to the system language preferences. Empty when nothing says.
 std::vector<std::string> ui_languages();
 
 // -- shared libraries ---------------------------------------------------------
@@ -211,11 +211,11 @@ struct watch_options
     std::chrono::milliseconds settle{0};
 };
 
-// A folder watched for changes (ReadDirectoryChangesW on Windows, inotify
-// on Linux) until the watch is destroyed. The callback runs on the watch's
-// own thread. Destruction joins that thread: post destruction to the UI or
-// another owner thread. Destroying the watch from its own callback is fatal. A move across the folder's edge is
-// removed or added.
+// Watch a folder with ReadDirectoryChangesW on Windows, inotify on Linux
+// or FSEvents on macOS. Callbacks run serially in the background. Destroy
+// the watch on the UI or another owner thread to wait for callbacks to end.
+// Destroying it from its own callback is fatal. A move across the folder's
+// edge is removed or added. FSEvents also reports renames as separate ends.
 class directory_watch
 {
 public:
@@ -311,11 +311,11 @@ bool open_url(std::string_view url);
 // D-Bus through gio, loaded at run time. False if it couldn't be shown.
 // May wait for D-Bus to start the portal (up to 5 s).
 bool open_with(const std::filesystem::path&);
-// Whether open_with has a chooser to show: always on Windows; elsewhere
-// whether the portal's OpenURI answers, asked once and remembered.
+// Whether open_with has a chooser to show: always on Windows, never on macOS,
+// on Linux whether the portal's OpenURI answers, asked once and remembered.
 bool open_with_available();
 // Shows the file manager at the item, selected where the platform can
-// (Explorer; FileManager1 on Linux: Dolphin, Nautilus, Nemo, Thunar),
+// (Explorer, Finder, FileManager1 on Linux: Dolphin, Nautilus, Nemo, Thunar),
 // else at its folder.
 bool reveal(const std::filesystem::path&);
 
@@ -449,8 +449,8 @@ bool network_online();
 // -- secrets ------------------------------------------------------------------
 
 // The user's keychain, for tokens and passwords: Windows' Credential Manager
-// (a generic credential, kept on this machine for this user); elsewhere the
-// Secret Service (GNOME Keyring, KWallet, KeePassXC) through libsecret,
+// (a generic credential, kept on this machine for this user), macOS Keychain,
+// or Linux Secret Service (GNOME Keyring, KWallet, KeePassXC) via libsecret,
 // loaded when first used. Blocking, and the keychain may ask to be unlocked:
 // for a worker thread. Names are the caller's: start them with the app's
 // name ("tortilla:github.com:someone"), as keychain programs list them.
@@ -477,7 +477,7 @@ struct decoded_image
 };
 
 // PNG, JPEG, GIF, BMP, ... in memory, decoded by the platform: WIC on
-// Windows; elsewhere gdk-pixbuf, loaded on first use (without it, nullopt).
+// Windows, Image I/O on macOS, gdk-pixbuf on Linux (loaded on first use).
 // For bytes from anywhere, the network included: an image over 8192 px on a
 // side or 64 Mpx is refused before its pixels are allocated. The first frame
 // only; EXIF orientation isn't applied. Any thread.

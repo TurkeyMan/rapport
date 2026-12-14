@@ -28,6 +28,22 @@ add_library(rapport_shell_probe STATIC src/probe_main.cpp)
 add_library(rapport::shell_probe ALIAS rapport_shell_probe)
 target_link_libraries(rapport_shell_probe PUBLIC rapport_shell)
 
+if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(rapport_shell PRIVATE src/macos/host.mm)
+    target_link_libraries(rapport_shell PRIVATE "-framework Foundation")
+    # Only the containing app opens Finder's extension settings.
+    add_library(rapport_shell_finder STATIC src/macos/finder.mm)
+    add_library(rapport::shell_finder ALIAS rapport_shell_finder)
+    target_link_libraries(rapport_shell_finder PUBLIC rapport_shell PRIVATE "-framework FinderSync")
+    set_target_properties(rapport_shell rapport_shell_finder PROPERTIES OBJCXX_STANDARD 23)
+    install(TARGETS rapport_shell_finder EXPORT rapportShellTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT dev)
+    install(FILES cmake/Finder.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/rapport COMPONENT dev)
+    install(DIRECTORY src/macos DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/rapport COMPONENT dev
+            PATTERN "host.mm" EXCLUDE PATTERN "finder.mm" EXCLUDE)
+endif()
+
 if(WIN32)
     add_library(rapport_shell_explorer STATIC src/win32/explorer_menu.cpp
         src/win32/explorer_badges.cpp src/win32/explorer_command.cpp)

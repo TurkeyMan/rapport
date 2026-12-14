@@ -38,7 +38,6 @@ add_library(rapport ${rapport_library_type}
     src/rapport.cpp
     src/sys.cpp
     src/http.cpp
-    src/secrets.cpp
     src/network.cpp
     src/watch.cpp
     src/image.cpp
@@ -60,13 +59,23 @@ if(WIN32)
     target_sources(rapport PRIVATE src/gpu_d3d11.cpp)
     target_link_libraries(rapport PRIVATE shell32 ole32 uuid winhttp advapi32 windowscodecs d3d11 dxgi)
 endif()
+if(APPLE)
+    enable_language(OBJCXX)
+    target_sources(rapport PRIVATE src/macos.mm)
+    set_target_properties(rapport PROPERTIES OBJCXX_STANDARD 23 OBJCXX_STANDARD_REQUIRED ON)
+    set_source_files_properties(src/macos.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(rapport PRIVATE "-framework Foundation" "-framework Security"
+                          "-framework CoreServices" "-framework CoreGraphics" "-framework ImageIO")
+else()
+    target_sources(rapport PRIVATE src/secrets.cpp)
+endif()
 # D-Bus elsewhere through gio, loaded at run time.
 if(NOT WIN32)
     target_sources(rapport PRIVATE src/gio.cpp)
 endif()
-# rap::gpu on Vulkan elsewhere: only the headers are needed, the loader is
+# rap::gpu on Vulkan on Linux: only the headers are needed, the loader is
 # opened at run time.
-if(NOT WIN32)
+if(NOT WIN32 AND NOT APPLE)
     find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(RAPPORT_VULKAN QUIET vulkan)

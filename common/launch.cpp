@@ -4,7 +4,11 @@
 #include <cerrno>
 #include <spawn.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
 #endif
 
 namespace rap::launch
@@ -58,6 +62,9 @@ bool spawn_detached(const std::vector<std::string>& argv, const std::filesystem:
 
     std::string dir_var = "RAPPORT_LAUNCH_DIR=" + dir.string();
     std::vector<char*> env;
+#ifdef __APPLE__
+    char** environ = *_NSGetEnviron();
+#endif
     for (char** e = environ; *e; ++e)
         if (!std::string_view(*e).starts_with("RAPPORT_LAUNCH_DIR=")) env.push_back(*e);
     if (!dir.empty()) env.push_back(dir_var.data());

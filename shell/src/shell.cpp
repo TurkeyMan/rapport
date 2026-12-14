@@ -80,6 +80,15 @@ bool launch(const std::filesystem::path& program, const std::vector<std::string>
             const std::filesystem::path& working_dir)
 {
     std::vector<std::string> argv{program.string()};
+#ifdef __APPLE__
+    // A child of Finder's XPC service can't use the user's login keychain.
+    // Let Launch Services start the app, with a new process for the arguments.
+    if (working_dir.empty() && !program.empty() && program == host_executable())
+    {
+        const auto app = program.parent_path().parent_path().parent_path();
+        argv = {"/usr/bin/open", "-n", app.string(), "--args"};
+    }
+#endif
     argv.insert(argv.end(), args.begin(), args.end());
     return rap::launch::spawn_detached(argv, working_dir);
 }

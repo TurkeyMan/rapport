@@ -3,7 +3,7 @@
 Rapport is a portable platform toolkit abstraction; making desktop apps feel native everywhere.
 
 Write your application once, in modern C++, and rapport presents it through
-each platform's own toolkit: Win32 on Windows, and GTK or Qt on Linux, chosen
+each platform's own toolkit: Win32 on Windows, AppKit on macOS, and GTK or Qt on Linux, chosen
 to match the desktop it runs on. Your users get the real thing: native
 controls, menus, dialogs, keyboard handling and accessibility, looking and
 behaving exactly as they expect. You get one clean API.
@@ -48,7 +48,47 @@ int main(int argc, char** argv)
 - **Light.** Plain C++ and CMake, with nothing to ship beyond the toolkit the
   platform already has.
 
+## Building on macOS
+
+Use Xcode 27 on macOS 27. The experimental Cocoa backend uses AppKit.
+The core uses FSEvents, Image I/O and Keychain.
+
+```sh
+brew install cmake ninja
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DRAPPORT_STATIC=ON
+cmake --build build --target rapport-demo rapport-frame rapport-canvas
+build/bin/rapport-frame --cycle
+build/bin/rapport-demo
+build/bin/rapport-canvas
+```
+
+The preview covers these three examples and Tortilla's Git workflows.
+It supports painted table cells, row checkboxes, outline views, search fields,
+menus, split views and document tabs. Tables support dragging rows and cell
+labels, and windows can accept files. Printing and the full gallery are pending.
+
+### Finder Sync
+
+On macOS, pass `MACOS_BUNDLE` to `rapport_add_shell_extension` with the
+app's CMake target. Use the app's bundle identifier as `ID`. Enable
+Objective-C++ in the host project and link the app to `rapport::shell_finder`.
+Rapport embeds a sandboxed Finder Sync extension and a private XPC service
+in the bundle. The service hosts the same `rap::shell::provider` used by
+the other platforms.
+
+Implement `monitored_directories()` to choose where Finder asks for menus
+and badges. Pass the provider's PNG icons in `MACOS_RESOURCES`. Call
+`rap::shell::monitored_directories_changed()` when the list changes and
+`rap::shell::show_finder_settings()` to let the user enable the extension.
+The provider can use `rap::shell::host_executable()` to launch the app.
+Use `<target>-probe --configuration` to inspect the directories and badges.
+
+The nested bundles use ad hoc signing by default. For a signed build, set
+`MACOS_SIGN_IDENTITY` and sign the host after adding the extension.
+
 ## Known limitations
+
+- The macOS port has no GPU backend or Open With chooser.
 
 - GTK 3 on Wayland at fractional scales draws at the next whole scale and
   the compositor scales it down: the right size, slightly soft. GTK 4 and Qt

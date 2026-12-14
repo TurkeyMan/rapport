@@ -1,7 +1,6 @@
 // rap::sys::decode_image: the platform's own decoders, which are maintained
-// and hardened with the OS. WIC on Windows; elsewhere gdk-pixbuf, loaded on
-// first use like libcurl in http.cpp, so the core neither builds nor installs
-// against it.
+// and hardened with the OS. WIC on Windows, Image I/O on macOS, gdk-pixbuf on
+// Linux (loaded on first use like libcurl in http.cpp).
 #include "rapport/sys.h"
 #include "rapport/widgets.h"
 
@@ -15,6 +14,9 @@
 #include <windows.h>
 
 #include <wincodec.h>
+#elif defined(__APPLE__)
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
 #endif
 
 namespace rap::sys
@@ -85,6 +87,48 @@ std::optional<decoded_image> decode_image(std::span<const uint8_t> bytes)
     out.pixels.resize(size_t(w) * h * 4);
     if (FAILED(converter->CopyPixels(nullptr, w * 4, UINT(out.pixels.size()), out.pixels.data())))
         return std::nullopt;
+    return out;
+}
+
+#elif defined(__APPLE__)
+
+std::optional<decoded_image> decode_image(std::span<const uint8_t> bytes)
+{
+    if (bytes.empty()) return std::nullopt;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(nullptr, bytes.data(), bytes.size(), kCFAllocatorNull);
+    CGImageSourceRef source = CGImageSourceCreateWithData(data, nullptr);
+    CFRelease(data);
+    if (!source) return std::nullopt;
+    // Check the dimensions before asking Image I/O to decode any pixels.
+    int width = 0, height = 0;
+    if (auto props = CGImageSourceCopyPropertiesAtIndex(source, 0, nullptr))
+    {
+        auto get = [&](CFStringRef key, int& value)
+        {
+            if (auto n = static_cast<CFNumberRef>(CFDictionaryGetValue(props, key)))
+                CFNumberGetValue(n, kCFNumberIntType, &value);
+        };
+        get(kCGImagePropertyPixelWidth, width);
+        get(kCGImagePropertyPixelHeight, height);
+        CFRelease(props);
+    }
+    CGImageRef image = acceptable(width, height) ? CGImageSourceCreateImageAtIndex(source, 0, nullptr) : nullptr;
+    CFRelease(source);
+    if (!image) return std::nullopt;
+
+    decoded_image out{width, height, pixel_format::bgra8_premultiplied};
+    out.pixels.resize(size_t(width) * height * 4);
+    CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(out.pixels.data(), width, height, 8, width * 4, rgb,
+                                                kCGBitmapByteOrder32Little | uint32_t(kCGImageAlphaPremultipliedFirst));
+    CGColorSpaceRelease(rgb);
+    if (context)
+    {
+        CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+        CGContextRelease(context);
+    }
+    CGImageRelease(image);
+    if (!context) return std::nullopt;
     return out;
 }
 

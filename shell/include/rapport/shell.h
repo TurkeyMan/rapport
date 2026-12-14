@@ -1,11 +1,12 @@
 // rapport shell: an app's entries in the file manager's context menu, and
 // badges on its icons, through each platform's own extension point
-// (badges: Explorer, Nautilus, Nemo, Caja and Dolphin).
+// (badges: Explorer, Finder, Nautilus, Nemo, Caja and Dolphin).
 //
 // An app writes a provider, built with rapport_add_shell_extension() into an
-// extension the file manager loads: a COM DLL for Explorer, a plugin each for
-// Nautilus, Nemo, Caja, Thunar and Dolphin. It runs inside the file manager's
-// process, so it stays small: no toolkit, nothing slow on the UI thread, and
+// extension the file manager loads: a COM DLL for Explorer, a Finder Sync
+// extension with a private service on macOS, a plugin each for Nautilus,
+// Nemo, Caja, Thunar and Dolphin. Outside macOS it runs inside the file
+// manager's process, so it stays small: no toolkit, no slow UI work, and
 // nothing that throws past it (the adapters catch, but a crash takes the file
 // manager down). Choosing an item usually launches the app with launch().
 #pragma once
@@ -65,6 +66,10 @@ public:
     virtual std::vector<menu_item> menu(const selection&) = 0;
     virtual void invoke(std::string_view id, const selection&) = 0;
 
+    // Finder Sync asks for menus and badges under these absolute paths.
+    // The default leaves only the toolbar available.
+    virtual std::vector<std::filesystem::path> monitored_directories() const { return {}; }
+
     // The same every time: Windows registers them when the extension is
     // installed (at most 15, an Explorer limit shared with other apps).
     virtual std::vector<badge_kind> badge_kinds() const { return {}; }
@@ -76,7 +81,7 @@ public:
 
     // Badges that changed: their paths, or none for any of them.
     using badges_changed = std::function<void(std::vector<std::filesystem::path>)>;
-    // The Linux file managers ask for a file's badge again only when told
+    // Finder and the Linux file managers ask for a file's badge again only when told
     // to, which only the extension can: it calls this once, on the provider
     // badge() is asked of, before asking. The provider then watches as it
     // can and calls `changed` from any thread, for as long as the process
@@ -84,6 +89,15 @@ public:
     // (SHChangeNotify), and never calls it.
     virtual void watch_badges(badges_changed changed) { (void)changed; }
 };
+
+#ifdef __APPLE__
+// For the containing app. Finder manages whether the extension is enabled.
+void show_finder_settings();
+void monitored_directories_changed();
+
+// For the provider in the XPC service. Empty outside the app bundle.
+std::filesystem::path host_executable();
+#endif
 
 // The extension's own directory. On Windows its icons and its app sit beside
 // it; on Linux it's the file manager's plugin directory, holding nothing else
