@@ -114,7 +114,6 @@ struct page
     NSView* root = nil;
     widget_list widgets;
     __weak NSView* focus = nil;
-    bool lazy = false;
 };
 using build_page = std::function<page(const node&)>;
 
@@ -280,22 +279,15 @@ private:
             int i = index;
             auto f = std::exchange(lazy[i], {});
             pages[i] = build_(f());
-            pages[i].lazy = true;
         }
-        // Size to the visible tab set. Detaching the previous page would
-        // let its replacement move an enclosing split view's divider.
-        for (int i = 0; i < int(pages.size()); ++i)
-        {
-            NSView* root = pages[i].root;
-            if (!root) continue;
-            if (!visible[i] || (pages[i].lazy && i != index))
-            {
-                [root removeFromSuperview];
-                continue;
-            }
-            root.hidden = i != index;
-            if (!root.superview) pin(root, host, 0);
-        }
+        // Only the selected page takes part in layout. A tab appearing
+        // in the background must not move an enclosing divider.
+        NSView* next = index < 0 ? nil : pages[index].root;
+        if (host.subviews.firstObject == next) return;
+        [host.subviews.firstObject removeFromSuperview];
+        // Fill the host before honouring a nested splitter's preferred
+        // sizes (250). A page with only a label can leave space below it.
+        if (next) pin(next, host, 0, true, 300);
     }
     NSSegmentedControl* strip = [NSSegmentedControl new];
     NSView* host = [NSView new];

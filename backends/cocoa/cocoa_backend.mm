@@ -755,17 +755,25 @@ static NSStackView* stack(bool vertical = false)
     return s;
 }
 
-static void pin(NSView* view, NSView* parent, CGFloat margin, bool fill = true)
+static void pin(NSView* view, NSView* parent, CGFloat margin, bool fill = true,
+                NSLayoutPriority bottomPriority = NSLayoutPriorityRequired)
 {
     view.translatesAutoresizingMaskIntoConstraints = NO;
     [parent addSubview:view];
+    auto* bottom = [view.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor constant:-margin];
+    if (bottomPriority < NSLayoutPriorityRequired)
+    {
+        bottom.priority = bottomPriority;
+        [view.bottomAnchor constraintLessThanOrEqualToAnchor:parent.bottomAnchor constant:-margin]
+            .active = YES;
+    }
     [NSLayoutConstraint activateConstraints:@[
         [view.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor constant:margin],
         [view.topAnchor constraintEqualToAnchor:parent.topAnchor constant:margin],
         fill ? [view.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor constant:-margin]
              : [view.trailingAnchor constraintLessThanOrEqualToAnchor:parent.trailingAnchor
                                                              constant:-margin],
-        [view.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor constant:-margin]
+        bottom
     ]];
 }
 
@@ -1202,6 +1210,10 @@ private:
         {
             auto* child = build(pane, !split.vertical, true);
             [split addArrangedSubview:child];
+            // Hold the divider more strongly than a tab fills its host (300),
+            // but let a drag override it (490).
+            if (!split.vertical && std::holds_alternative<spec::tabs>(pane.spec))
+                [split setHoldingPriority:400 forSubviewAtIndex:split.arrangedSubviews.count - 1];
             auto* dimension = split.vertical ? child.widthAnchor : child.heightAnchor;
             // Keep enough space for at least a header and a few rows.
             [dimension constraintGreaterThanOrEqualToConstant:96].active = YES;
