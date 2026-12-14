@@ -1,0 +1,1197 @@
+#include "cocoa_painter.h"
+#include "rapport/backend.h"
+#include "rapport/sys.h"
+#import <QuartzCore/QuartzCore.h>
+
+#include <deque>
+#include <mutex>
+
+using namespace rap;
+using namespace rap::cocoa;
+
+// Controls hold their target weakly. The corresponding Rapport widget owns it.
+@interface RAPAction : NSObject <NSComboBoxDelegate, NSTextViewDelegate>
+{
+@public
+    std::function<void()> perform, changed;
+}
+@end
+@implementation RAPAction
+- (void)invoke:(id)sender
+{
+    if (auto f = perform) f();
+}
+- (void)edit:(id)sender
+{
+    if (auto f = changed) f();
+}
+- (void)controlTextDidChange:(NSNotification*)note
+{
+    if (auto f = changed) f();
+}
+- (void)textDidChange:(NSNotification*)note
+{
+    if (auto f = changed) f();
+}
+@end
+
+namespace rap::cocoa
+{
+static NSString* title(const std::string& s)
+{
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '_' && i + 1 < s.size()) ++i;
+        out += s[i];
+    }
+    return str(out);
+}
+
+static NSString* stock(dialog_role role)
+{
+    using enum dialog_role;
+    switch (role)
+    {
+    case ok: return @"OK";
+    case cancel: return @"Cancel";
+    case apply: return @"Apply";
+    case close: return @"Close";
+    case yes: return @"Yes";
+    case no: return @"No";
+    case help: return @"Help";
+    case reset: return @"Reset";
+    case none: return @"";
+    }
+}
+
+static CGFloat pixels(extent e, CGFloat fallback = 0)
+{
+    if (e.unit == extent::unit::chars)
+        return ceil(e.value * [@"0" sizeWithAttributes:attributes({})].width);
+    if (e.unit == extent::unit::lines)
+        return ceil(e.value * [@"Ag" sizeWithAttributes:attributes({})].height);
+    return e.unit == extent::unit::px ? e.value : fallback;
+}
+
+static NSImage* symbol(const icon& i)
+{
+    if (i.draw)
+    {
+        auto draw = i.draw;
+        return [NSImage
+             imageWithSize:NSMakeSize(16, 16)
+                   flipped:YES
+            drawingHandler:^BOOL(NSRect r) {
+              auto context = NSGraphicsContext.currentContext.CGContext;
+              cocoa_painter p(CGContextConvertSizeToDeviceSpace(context, CGSizeMake(1, 0)).width);
+              draw(p, dimensions(r.size));
+              return YES;
+            }];
+    }
+    NSString* name = @{
+        @"zoom-original" : @"1.magnifyingglass",
+        @"edit-copy" : @"doc.on.doc",
+        @"view-fullscreen" : @"arrow.up.left.and.arrow.down.right"
+    }[str(i.name)];
+    return name ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil;
+}
+
+static unsigned modifiers(NSEvent* event)
+{
+    auto m = event.modifierFlags;
+    return (m & NSEventModifierFlagShift ? mod_shift : 0) |
+           (m & NSEventModifierFlagControl ? mod_ctrl : 0) |
+           (m & NSEventModifierFlagOption ? mod_alt : 0) |
+           (m & NSEventModifierFlagCommand ? mod_meta : 0);
+}
+
+static key_event key_pressed(NSEvent* event)
+{
+    key_event e{.press = event.type == NSEventTypeKeyDown,
+                .modifiers = modifiers(event),
+                .repeat = bool(event.isARepeat)};
+    NSString* s = event.charactersIgnoringModifiers.lowercaseString;
+    if (!s.length) return e;
+    unichar c = [s characterAtIndex:0];
+    switch (c)
+    {
+    case 27: e.key = key::escape; break;
+    case '\r': e.key = key::enter; break;
+    case ' ': e.key = key::space; break;
+    case NSLeftArrowFunctionKey: e.key = key::left; break;
+    case NSRightArrowFunctionKey: e.key = key::right; break;
+    case NSUpArrowFunctionKey: e.key = key::up; break;
+    case NSDownArrowFunctionKey: e.key = key::down; break;
+    default:
+        if (c >= NSF1FunctionKey && c <= NSF12FunctionKey)
+            e.key = key(int(key::f1) + c - NSF1FunctionKey);
+        else
+        {
+            e.key = key::character;
+            e.codepoint = c;
+        }
+    }
+    return e;
+}
+
+template <class Base, class View = NSView>
+class control : public Base
+{
+public:
+    explicit control(View* v)
+        : view(v)
+    {
+    }
+    void set_enabled(bool enabled) override
+    {
+        if ([view isKindOfClass:NSControl.class]) [(NSControl*)view setEnabled:enabled];
+    }
+    void set_visible(bool show) override { view.hidden = !show; }
+    void set_tooltip(const std::string& t) override { view.toolTip = str(t); }
+    void focus() override { [view.window makeFirstResponder:view]; }
+    bool has_focus() const override
+    {
+        auto* r = view.window.firstResponder;
+        return r == view || ([r isKindOfClass:NSView.class] && [(NSView*)r isDescendantOf:view]);
+    }
+    View* view;
+
+protected:
+    void connect(NSControl* sender, std::function<void()> f)
+    {
+        if (!action) action = [RAPAction new];
+        action->perform = std::move(f);
+        sender.target = action;
+        sender.action = @selector(invoke:);
+    }
+    RAPAction* action = nil;
+};
+
+class cocoa_label : public control<label>
+{
+public:
+    cocoa_label(NSView* v, const spec::label& s)
+        : control(v)
+    {
+        if (s.link)
+        {
+            auto* b = (NSButton*)v;
+            b.bordered = NO;
+            b.contentTintColor = NSColor.linkColor;
+            b.image = symbol(s.icon);
+            b.imagePosition = b.image ? NSImageLeft : NSNoImage;
+            connect(b, s.on_click);
+        }
+        set_text(s.text);
+    }
+    void set_text(const std::string& t) override
+    {
+        if ([view isKindOfClass:NSButton.class])
+            ((NSButton*)view).attributedTitle = [[NSAttributedString alloc]
+                initWithString:str(t)
+                    attributes:@{
+                        NSForegroundColorAttributeName : NSColor.linkColor,
+                        NSFontAttributeName : [NSFont systemFontOfSize:NSFont.systemFontSize]
+                    }];
+        else
+            ((NSTextField*)view).stringValue = str(t);
+    }
+};
+
+class cocoa_button : public control<button, NSButton>
+{
+public:
+    using control::control;
+    void set_text(const std::string& s) override { view.title = title(s); }
+    void set_icon(const icon& i) override
+    {
+        view.image = symbol(i);
+        view.imagePosition = view.image ? NSImageLeft : NSNoImage;
+    }
+    void on_click(std::function<void()> fn) override { connect(view, std::move(fn)); }
+};
+
+class cocoa_tool : public control<tool_button, NSButton>
+{
+public:
+    using control::control;
+    void set_icon(const icon& i) override { view.image = symbol(i); }
+    bool checked() const override { return view.state == NSControlStateValueOn; }
+    void set_checked(bool on) override
+    {
+        view.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    void on_click(std::function<void()> f) override { connect(view, std::move(f)); }
+    void on_toggled(std::function<void(bool)> f) override
+    {
+        connect(view,
+                [this, f]
+                {
+                    if (f) f(checked());
+                });
+    }
+};
+
+class cocoa_check : public control<check, NSButton>
+{
+public:
+    using control::control;
+    bool checked() const override { return view.state == NSControlStateValueOn; }
+    void set_checked(bool on) override
+    {
+        set_state(on ? check_state::checked : check_state::unchecked);
+    }
+    check_state state() const override
+    {
+        return view.state == NSControlStateValueMixed ? check_state::indeterminate
+               : checked()                            ? check_state::checked
+                                                      : check_state::unchecked;
+    }
+    void set_state(check_state s) override
+    {
+        view.allowsMixedState = s == check_state::indeterminate;
+        view.state = view.allowsMixedState       ? NSControlStateValueMixed
+                     : s == check_state::checked ? NSControlStateValueOn
+                                                 : NSControlStateValueOff;
+    }
+    void on_toggled(std::function<void(bool)> f) override
+    {
+        connect(view,
+                [this, f]
+                {
+                    if (f) f(checked());
+                });
+    }
+};
+
+class cocoa_slider : public control<slider, NSSlider>
+{
+public:
+    cocoa_slider(NSSlider* v, const spec::slider& s)
+        : control(v)
+        , map(s.map)
+    {
+        set_range(s.min, s.max);
+        set_value(s.value);
+        set_marks(s.marks);
+    }
+    double value() const override { return map.value(view.doubleValue); }
+    void set_value(double v) override { view.doubleValue = map.track(v); }
+    void set_range(double a, double b) override
+    {
+        view.minValue = map.track(a);
+        view.maxValue = map.track(b);
+    }
+    void set_marks(std::vector<std::pair<double, std::string>> marks) override
+    {
+        // NSSlider ticks are evenly spaced only.
+        view.numberOfTickMarks = 0;
+        for (size_t i = 0; i < marks.size(); ++i)
+            if (marks.size() < 2 ||
+                map.track(marks[i].first) !=
+                    view.minValue + (view.maxValue - view.minValue) * i / (marks.size() - 1))
+                return;
+        view.numberOfTickMarks = marks.size();
+    }
+    void on_changed(std::function<void(double)> f) override
+    {
+        connect(view,
+                [this, f]
+                {
+                    if (f) f(value());
+                });
+    }
+
+private:
+    slider_map map;
+};
+
+class cocoa_spin : public control<spin, NSStepper>
+{
+public:
+    cocoa_spin(NSStepper* v, NSTextField* field, const spec::spin& s)
+        : control(v)
+        , field_(field)
+    {
+        v.increment = s.step;
+        v.valueWraps = NO;
+        field_.formatter = [NSNumberFormatter new];
+        ((NSNumberFormatter*)field_.formatter).maximumFractionDigits = s.digits;
+        set_range(s.min, s.max);
+        set_value(s.value);
+        connect(v,
+                [this]
+                {
+                    set_value(view.doubleValue);
+                    if (changed) changed(value());
+                });
+        field_.target = action;
+        field_.action = @selector(edit:);
+        action->changed = [this]
+        {
+            set_value(field_.doubleValue);
+            if (changed) changed(value());
+        };
+    }
+    double value() const override { return view.doubleValue; }
+    void set_value(double v) override
+    {
+        view.doubleValue = std::clamp(v, view.minValue, view.maxValue);
+        field_.doubleValue = value();
+    }
+    void set_range(double a, double b) override
+    {
+        view.minValue = a;
+        view.maxValue = b;
+    }
+    void on_changed(std::function<void(double)> f) override { changed = std::move(f); }
+
+private:
+    NSTextField* field_;
+    std::function<void(double)> changed;
+};
+
+class cocoa_well : public control<color_button, NSColorWell>
+{
+public:
+    using control::control;
+    rap::color color() const override { return rgba(view.color); }
+    void set_color(rap::color c) override { view.color = native(c); }
+    void on_changed(std::function<void(rap::color)> f) override
+    {
+        connect(view,
+                [this, f]
+                {
+                    if (f) f(color());
+                });
+    }
+};
+
+class cocoa_combo : public control<combo, NSComboBox>
+{
+public:
+    cocoa_combo(NSComboBox* v, const spec::combo& s)
+        : control(v)
+    {
+        set_items(s.items);
+        set_text(s.text);
+        connect(v, {});
+        v.delegate = action;
+    }
+    void set_items(std::vector<std::string> items) override
+    {
+        [view removeAllItems];
+        for (auto& item : items) [view addItemWithObjectValue:str(item)];
+    }
+    std::string text() const override { return view.stringValue.UTF8String; }
+    void set_text(const std::string& s) override { view.stringValue = str(s); }
+    void on_changed(std::function<void(const std::string&)> f) override
+    {
+        action->changed = [this, f]
+        {
+            if (f) f(text());
+        };
+    }
+    void on_activate(std::function<void()> f) override { action->perform = std::move(f); }
+};
+
+class cocoa_text : public control<text_view, NSScrollView>
+{
+public:
+    cocoa_text(NSScrollView* v, const spec::text_view& s)
+        : control(v)
+        , field((NSTextView*)v.documentView)
+    {
+        action = [RAPAction new];
+        field.delegate = action;
+        field.richText = NO;
+        if (s.monospace)
+            field.font = [NSFont monospacedSystemFontOfSize:NSFont.systemFontSize
+                                                     weight:NSFontWeightRegular];
+        field.string = str(s.text);
+        set_read_only(s.read_only);
+    }
+    std::string text() const override { return field.string.UTF8String; }
+    void set_text(const std::string& s, std::vector<span> spans) override
+    {
+        field.string = str(s);
+        for (auto& part : spans)
+            [field.textStorage addAttributes:attributes(part.style)
+                                       range:range(s, part.begin, part.end)];
+    }
+    void append(const std::string& s, const text_style& style) override
+    {
+        [field.textStorage
+            appendAttributedString:[[NSAttributedString alloc] initWithString:str(s)
+                                                                   attributes:attributes(style)]];
+    }
+    void set_read_only(bool ro) override { field.editable = !ro; }
+    void on_changed(std::function<void()> f) override { action->changed = std::move(f); }
+    std::pair<size_t, size_t> selection() const override
+    {
+        NSRange r = field.selectedRange;
+        auto index = [&](NSUInteger i)
+        {
+            return
+                [[field.string substringToIndex:i] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        };
+        return {index(r.location), index(NSMaxRange(r))};
+    }
+    void select(size_t a, size_t b) override { field.selectedRange = range(text(), a, b); }
+
+private:
+    static NSRange range(const std::string& s, size_t a, size_t b)
+    {
+        NSUInteger start = str(s.substr(0, a)).length;
+        return NSMakeRange(start, str(s.substr(0, b)).length - start);
+    }
+    NSTextView* field;
+};
+}  // namespace rap::cocoa
+#include "cocoa_canvas.h"
+#include "cocoa_table.h"
+
+@interface RAPWindow : NSWindow <NSWindowDelegate>
+{
+@public
+    std::function<bool()> closing;
+    std::function<void(dialog_role)> finished;
+    std::function<void(bool)> fullscreenChanged;
+    std::function<bool(const key_event&)> keyHandler;
+    BOOL dialog;
+}
+@end
+@implementation RAPWindow
+- (void)finish:(dialog_role)role
+{
+    if (self.sheetParent)
+        [self.sheetParent endSheet:self];
+    else
+        [self orderOut:nil];
+    if (auto f = std::exchange(finished, {})) f(role);
+}
+- (BOOL)windowShouldClose:(id)sender
+{
+    if (auto f = closing; f && !f()) return NO;
+    if (dialog)
+        [self finish:dialog_role::cancel];
+    else
+    {
+        [self orderOut:nil];
+        if (!closing)
+        {
+            for (NSWindow* w in NSApp.windows)
+                if ([w isKindOfClass:RAPWindow.class] && w.visible) return NO;
+            [NSApp stop:nil];
+        }
+    }
+    return NO;
+}
+- (void)cancelOperation:(id)sender
+{
+    if (dialog) [self performClose:sender];
+}
+- (void)windowDidEnterFullScreen:(NSNotification*)note
+{
+    if (auto f = fullscreenChanged) f(true);
+}
+- (void)windowDidExitFullScreen:(NSNotification*)note
+{
+    if (auto f = fullscreenChanged) f(false);
+}
+- (void)sendEvent:(NSEvent*)e
+{
+    if (e.type == NSEventTypeKeyDown && ![self.firstResponder isKindOfClass:NSTextView.class])
+        if (auto f = keyHandler; f && f(key_pressed(e))) return;
+    [super sendEvent:e];
+}
+@end
+
+namespace rap::cocoa
+{
+class cocoa_splitter : public control<splitter, NSSplitView>
+{
+public:
+    using control::control;
+    ~cocoa_splitter()
+    {
+        if (observer) [NSNotificationCenter.defaultCenter removeObserver:observer];
+    }
+    std::vector<float> sizes() const override
+    {
+        std::vector<float> result;
+        for (NSView* v in view.arrangedSubviews)
+            result.push_back(view.vertical ? v.frame.size.width : v.frame.size.height);
+        return result;
+    }
+    void set_sizes(const std::vector<float>& sizes) override
+    {
+        CGFloat pos = 0;
+        for (size_t i = 0; i < sizes.size() && i + 1 < view.arrangedSubviews.count; ++i)
+        {
+            [view setPosition:pos + sizes[i] ofDividerAtIndex:i];
+            pos += sizes[i] + divider();
+        }
+    }
+    void on_moved(std::function<void()> f) override
+    {
+        if (observer) [NSNotificationCenter.defaultCenter removeObserver:observer];
+        observer = [NSNotificationCenter.defaultCenter
+            addObserverForName:NSSplitViewDidResizeSubviewsNotification
+                        object:view
+                         queue:nil
+                    usingBlock:^(NSNotification*) {
+                      if (f) f();
+                    }];
+    }
+    float divider() const override { return view.dividerThickness; }
+
+private:
+    id observer = nil;
+};
+
+static NSStackView* stack(bool vertical = false)
+{
+    auto* s = [NSStackView new];
+    s.orientation = vertical ? NSUserInterfaceLayoutOrientationVertical
+                             : NSUserInterfaceLayoutOrientationHorizontal;
+    s.alignment = vertical ? NSLayoutAttributeLeading : NSLayoutAttributeCenterY;
+    s.distribution = NSStackViewDistributionFill;
+    s.spacing = vertical ? 12 : 8;
+    s.detachesHiddenViews = YES;
+    return s;
+}
+
+static void pin(NSView* view, NSView* parent, CGFloat margin)
+{
+    view.translatesAutoresizingMaskIntoConstraints = NO;
+    [parent addSubview:view];
+    [NSLayoutConstraint activateConstraints:@[
+        [view.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor constant:margin],
+        [view.topAnchor constraintEqualToAnchor:parent.topAnchor constant:margin],
+        [view.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor constant:-margin],
+        [view.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor constant:-margin]
+    ]];
+}
+
+class cocoa_window final : public rap::window
+{
+public:
+    cocoa_window(const window_spec& spec, NSWindow* parent, build_sink& sink)
+        : sink_(sink)
+    {
+        NSWindowStyleMask style =
+            NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable;
+        if (spec.resizable) style |= NSWindowStyleMaskResizable;
+        if (spec.dialog && spec.modal) parent_ = parent;
+        win = [[RAPWindow alloc]
+            initWithContentRect:NSMakeRect(0, 0, pixels(spec.width, 540), pixels(spec.height, 400))
+                      styleMask:style
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        win.releasedWhenClosed = NO;
+        win.delegate = win;
+        win->dialog = spec.dialog;
+        set_title(spec.title);
+        auto* content = build(spec.content, true);
+        CGFloat margin = spec.margins ? 20 : 0;
+        pin(content, win.contentView, margin);
+        [win.contentView layoutSubtreeIfNeeded];
+        auto fit = win.contentView.fittingSize;
+        CGFloat width = MAX(fit.width, pixels(spec.width, spec.dialog ? 520 : 700));
+        [win setContentSize:NSMakeSize(width, MAX(fit.height,
+                                                  pixels(spec.height, spec.dialog ? 0 : 460)))];
+        [win.contentView layoutSubtreeIfNeeded];
+        [win center];
+    }
+    ~cocoa_window()
+    {
+        if (destroyed_) destroyed_();
+        win.delegate = nil;
+        win->closing = {};
+        win->finished = {};
+        win->fullscreenChanged = {};
+        win->keyHandler = {};
+        close();
+        widgets_.clear();
+        [win close];
+    }
+    void set_title(const std::string& s) override { win.title = str(s); }
+    void show() override
+    {
+        if (parent_ && !win.sheetParent)
+            [parent_ beginSheet:win completionHandler:nil];
+        else if (getenv("RAPPORT_NO_ACTIVATE"))
+            [win orderFront:nil];
+        else
+            [win makeKeyAndOrderFront:nil];
+    }
+    void present() override
+    {
+        if (win.miniaturized) [win deminiaturize:nil];
+        show();
+        if (!getenv("RAPPORT_NO_ACTIVATE")) [NSApp activate];
+    }
+    void close() override
+    {
+        if (win.sheetParent)
+            [win.sheetParent endSheet:win];
+        else
+            [win orderOut:nil];
+    }
+    size_f size() const override { return dimensions(win.contentView.bounds.size); }
+    void resize(size_f s) override
+    {
+        [win setContentSize:NSMakeSize(s.w, s.h)];
+        [win.contentView layoutSubtreeIfNeeded];
+    }
+    void set_min_size(size_f s) override { win.contentMinSize = NSMakeSize(s.w, s.h); }
+    std::optional<point_f> position() const override
+    {
+        return point_f{float(NSMinX(win.frame)),
+                       float(NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(win.frame))};
+    }
+    void move(point_f p) override
+    {
+        [win setFrameTopLeftPoint:NSMakePoint(p.x,
+                                              NSMaxY(NSScreen.screens.firstObject.frame) - p.y)];
+    }
+    rect_f work_area() const override
+    {
+        NSRect r = (win.screen ?: NSScreen.mainScreen).visibleFrame;
+        return {float(r.origin.x), float(NSMaxY(NSScreen.screens.firstObject.frame) - NSMaxY(r)),
+                float(r.size.width), float(r.size.height)};
+    }
+    bool fullscreen() const override { return win.styleMask & NSWindowStyleMaskFullScreen; }
+    bool maximized() const override { return win.zoomed; }
+    void set_fullscreen(bool on) override
+    {
+        if (on != fullscreen()) [win toggleFullScreen:nil];
+    }
+    void on_fullscreen_changed(std::function<void(bool)> f) override
+    {
+        win->fullscreenChanged = std::move(f);
+    }
+    void set_icon(const icon&) override {}
+    void set_app_id(const std::string&) override {}
+    void set_menu_bar_visible(bool) override {}
+    void on_key(std::function<bool(const key_event&)> f) override
+    {
+        win->keyHandler = std::move(f);
+    }
+    void on_finished(std::function<void(dialog_role)> f) override { win->finished = std::move(f); }
+    void on_close_request(std::function<bool()> f) override { win->closing = std::move(f); }
+    void on_destroyed(std::function<void()> f) override { destroyed_ = std::move(f); }
+    void on_files_dropped(std::function<void(const std::vector<std::string>&)>) override {}
+    void busy_changed(bool) override {}
+    RAPWindow* win;
+
+private:
+    template <class T, class S, class... Args>
+    T& add(const S& s, Args&&... args)
+    {
+        auto w = std::make_unique<T>(std::forward<Args>(args)...);
+        auto& result = *w;
+        widgets_.push_back(std::move(w));
+        sink_.created(s, result);
+        return result;
+    }
+
+    NSView* build(const node& n, bool vertical)
+    {
+        auto* v =
+            std::visit([&](const auto& s) -> NSView* { return make(n, s, vertical); }, n.spec);
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        if (auto width = pixels(n.common.width))
+            [v.widthAnchor constraintEqualToConstant:width].active = YES;
+        if (auto height = pixels(n.common.height))
+            [v.heightAnchor constraintEqualToConstant:height].active = YES;
+        if (n.common.stretch || std::holds_alternative<spec::spacer>(n.spec))
+        {
+            auto axis = vertical ? NSLayoutConstraintOrientationVertical
+                                 : NSLayoutConstraintOrientationHorizontal;
+            [v setContentHuggingPriority:1 forOrientation:axis];
+            [v setContentCompressionResistancePriority:250 forOrientation:axis];
+        }
+        else if (vertical && [v isKindOfClass:NSStackView.class] &&
+                 [(NSStackView*)v orientation] == NSUserInterfaceLayoutOrientationHorizontal)
+        {
+            auto* height = [v.heightAnchor constraintEqualToConstant:v.fittingSize.height];
+            height.priority = NSLayoutPriorityDefaultHigh;
+            height.active = YES;
+        }
+        return v;
+    }
+    NSView* box(const node& n, const nodes& items, bool vertical)
+    {
+        auto* row = stack(vertical);
+        for (auto& child : items)
+        {
+            auto* v = build(child, vertical);
+            [row addArrangedSubview:v];
+            if (vertical && !pixels(child.common.width))
+                [v.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
+        }
+        if (n.common.handle || !n.common.visible || !n.common.tooltip.empty())
+            add<control<widget>>(n, row);
+        return row;
+    }
+    NSView* make(const node& n, const spec::box& s, bool)
+    {
+        if (s.deferred) return build(s.deferred(), s.dir == orientation::vertical);
+        return box(n, s.items, s.dir == orientation::vertical);
+    }
+    NSView* make(const node& n, const spec::toolbar& s, bool) { return box(n, s.items, false); }
+    NSView* make(const node&, const spec::spacer&, bool) { return [NSView new]; }
+    NSView* make(const node&, const spec::separator&, bool vertical)
+    {
+        auto* line = [NSBox new];
+        line.boxType = NSBoxSeparator;
+        if (vertical)
+            [line.heightAnchor constraintEqualToConstant:1].active = YES;
+        else
+        {
+            [line.widthAnchor constraintEqualToConstant:1].active = YES;
+            [line.heightAnchor constraintEqualToConstant:20].active = YES;
+        }
+        return line;
+    }
+    NSView* make(const node& n, const spec::label& s, bool)
+    {
+        NSView* v;
+        if (s.link)
+            v = [NSButton buttonWithTitle:@"" target:nil action:nil];
+        else
+        {
+            auto* field = s.wrap ? [NSTextField wrappingLabelWithString:str(s.text)]
+                                 : [NSTextField labelWithString:str(s.text)];
+            field.selectable = s.selectable;
+            if (s.wrap) field.preferredMaxLayoutWidth = 480;
+            if (s.ellipsize) field.lineBreakMode = NSLineBreakByTruncatingTail;
+            v = field;
+        }
+        add<cocoa_label>(n, v, s);
+        return v;
+    }
+    NSView* make(const node& n, const spec::button& s, bool)
+    {
+        auto* b = [NSButton buttonWithTitle:title(s.text) target:nil action:nil];
+        b.bordered = !s.flat;
+        auto& widget = add<cocoa_button>(n, b);
+        widget.set_icon(s.icon);
+        if (s.icon_only && b.image)
+        {
+            b.imagePosition = NSImageOnly;
+            b.toolTip = b.title;
+        }
+        return b;
+    }
+    NSView* make(const node& n, const spec::tool_button& s, bool)
+    {
+        auto* b = [NSButton buttonWithTitle:title(s.label) target:nil action:nil];
+        b.toolTip = b.title;
+        if (s.toggle) [b setButtonType:NSButtonTypePushOnPushOff];
+        auto& widget = add<cocoa_tool>(n, b);
+        widget.set_icon(s.icon);
+        if (b.image) b.imagePosition = NSImageOnly;
+        widget.set_checked(s.checked);
+        return b;
+    }
+    NSView* make(const node& n, const spec::check& s, bool)
+    {
+        auto* b = [NSButton checkboxWithTitle:title(s.text) target:nil action:nil];
+        add<cocoa_check>(n, b).set_state(s.state);
+        return b;
+    }
+    NSView* make(const node& n, const spec::combo& s, bool)
+    {
+        return add<cocoa_combo>(n, [NSComboBox new], s).view;
+    }
+    NSView* make(const node& n, const spec::slider& s, bool)
+    {
+        return add<cocoa_slider>(n, [NSSlider new], s).view;
+    }
+    NSView* make(const node& n, const spec::color_button& s, bool)
+    {
+        auto* well = [NSColorWell new];
+        well.color = native(s.color);
+        [well.widthAnchor constraintEqualToConstant:44].active = YES;
+        [well.heightAnchor constraintEqualToConstant:26].active = YES;
+        add<cocoa_well>(n, well);
+        return well;
+    }
+    NSView* make(const node& n, const spec::spin& s, bool)
+    {
+        auto* field = [NSTextField new];
+        [field.widthAnchor constraintEqualToConstant:48].active = YES;
+        auto* row = stack();
+        [row addArrangedSubview:field];
+        [row addArrangedSubview:add<cocoa_spin>(n, [NSStepper new], field, s).view];
+        return row;
+    }
+    NSView* make(const node& n, const spec::canvas& s, bool)
+    {
+        auto* v = [RAPCanvas new];
+        v->focusable = s.focusable;
+        add<cocoa_canvas>(n, v);
+        return v;
+    }
+    NSView* make(const node& n, const spec::text_view& s, bool)
+    {
+        auto* scroll = NSTextView.scrollableTextView;
+        scroll.borderType = s.frame ? NSBezelBorder : NSNoBorder;
+        add<cocoa_text>(n, scroll, s);
+        return scroll;
+    }
+    NSView* make(const node& n, const spec::list& s, bool)
+    {
+        return add<cocoa_table>(n, [NSScrollView new], s).view;
+    }
+    NSView* make(const node& n, const spec::splitter& s, bool)
+    {
+        auto* split = [NSSplitView new];
+        split.vertical = s.dir == orientation::horizontal;
+        split.dividerStyle = s.thin ? NSSplitViewDividerStyleThin : NSSplitViewDividerStyleThick;
+        for (auto& pane : s.panes) [split addArrangedSubview:build(pane, !split.vertical)];
+        add<cocoa_splitter>(n, split);
+        return split;
+    }
+    NSView* make(const node& n, const spec::form& s, bool)
+    {
+        auto* grid = [NSGridView new];
+        for (size_t i = 0; i < s.fields.size(); ++i)
+        {
+            NSView* label = i < s.label_widgets.size() && s.label_widgets[i]
+                                ? build(*s.label_widgets[i], false)
+                                : [NSTextField labelWithString:title(s.labels[i])];
+            [grid addRowWithViews:@[ label, build(s.fields[i], false) ]];
+        }
+        CGFloat width = 0;
+        for (NSUInteger i = 0; i < s.fields.size(); ++i)
+            width = MAX(width, [grid cellAtColumnIndex:0 rowIndex:i].contentView.fittingSize.width);
+        [grid columnAtIndex:0].width = width;
+        [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+        [grid columnAtIndex:1].xPlacement = NSGridCellPlacementFill;
+        [grid.heightAnchor constraintEqualToConstant:grid.fittingSize.height].active = YES;
+        if (n.common.handle) add<control<widget>>(n, grid);
+        return grid;
+    }
+    NSView* make(const node&, const spec::buttons& s, bool)
+    {
+        auto* row = stack();
+        [row addArrangedSubview:[NSView new]];
+        for (bool primary : {false, true})
+            for (auto& item : s.buttons)
+            {
+                auto role = item.role;
+                if (primary != (role == dialog_role::ok || role == dialog_role::yes)) continue;
+                auto* button =
+                    [NSButton buttonWithTitle:item.text.empty() ? stock(role) : title(item.text)
+                                       target:nil
+                                       action:nil];
+                [button.widthAnchor constraintGreaterThanOrEqualToConstant:80].active = YES;
+                if (primary) button.keyEquivalent = @"\r";
+                if (role == dialog_role::cancel || role == dialog_role::close)
+                    button.keyEquivalent = @"\033";
+                auto& w = add<cocoa_button>(item, button);
+                if (!item.on_click) w.on_click([this, role] { [win finish:role]; });
+                [row addArrangedSubview:button];
+            }
+        return row;
+    }
+    template <class T>
+    NSView* make(const node& n, const T&, bool)
+    {
+        throw std::runtime_error("Unsupported Cocoa widget " + std::to_string(n.spec.index()));
+    }
+    build_sink& sink_;
+    __weak NSWindow* parent_ = nil;
+    std::vector<std::unique_ptr<widget>> widgets_;
+    std::function<void()> destroyed_;
+};
+}  // namespace rap::cocoa
+
+@interface RAPApplicationDelegate : NSObject <NSApplicationDelegate>
+@end
+@implementation RAPApplicationDelegate
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)sender
+{
+    // Return control to the C++ main function for normal teardown.
+    [sender stop:nil];
+    return NSTerminateCancel;
+}
+- (void)applicationDidFinishLaunching:(NSNotification*)note
+{
+    if (!getenv("RAPPORT_NO_ACTIVATE")) [NSApp activate];
+}
+@end
+
+namespace rap::cocoa
+{
+static RAPWindow* handle(window* w)
+{
+    return w ? static_cast<cocoa_window*>(w)->win : nil;
+}
+
+static void install_menu()
+{
+    auto* bar = [NSMenu new];
+    auto menu = [&](NSString* name)
+    {
+        auto* item = [bar addItemWithTitle:name action:nil keyEquivalent:@""];
+        item.submenu = [[NSMenu alloc] initWithTitle:name];
+        return item.submenu;
+    };
+    auto* name = NSProcessInfo.processInfo.processName;
+    auto* app = menu(name);
+    [app addItemWithTitle:[@"Hide " stringByAppendingString:name]
+                   action:@selector(hide:)
+            keyEquivalent:@"h"];
+    [app addItem:NSMenuItem.separatorItem];
+    [app addItemWithTitle:[@"Quit " stringByAppendingString:name]
+                   action:@selector(terminate:)
+            keyEquivalent:@"q"];
+    auto* file = menu(@"File");
+    [file addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+    auto* edit = menu(@"Edit");
+    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSApp.mainMenu = bar;
+}
+
+class cocoa_backend final : public backend
+{
+public:
+    static backend* create(int*, char**, const look_options& look)
+    {
+        if (!NSThread.isMainThread) return nullptr;
+        @autoreleasepool
+        {
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            auto* result = new cocoa_backend;
+            NSApp.delegate = result->delegate;
+            install_menu();
+            result->set_color_scheme(look.color_scheme);
+            return result;
+        }
+    }
+    ~cocoa_backend()
+    {
+        NSApp.delegate = nil;
+        queue.reset();
+    }
+    std::string_view name() const override { return "cocoa"; }
+    std::unique_ptr<window> create_window(const window_spec& spec, window* parent,
+                                          build_sink& sink) override
+    {
+        @autoreleasepool
+        {
+            return std::make_unique<cocoa_window>(spec, handle(parent), sink);
+        }
+    }
+    int run() override
+    {
+        @autoreleasepool
+        {
+            if (!quitting) [NSApp run];
+        }
+        return code;
+    }
+    void quit(int status) override
+    {
+        quitting = true;
+        code = status;
+        [NSApp stop:nil];
+        // stop: only takes effect at the next event, including when called by a timer.
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                            location:NSZeroPoint
+                                       modifierFlags:0
+                                           timestamp:0
+                                        windowNumber:0
+                                             context:nil
+                                             subtype:0
+                                               data1:0
+                                               data2:0]
+                 atStart:NO];
+    }
+    void set_color_scheme(color_scheme c) override
+    {
+        if (auto theme = sys::env("RAPPORT_THEME"))
+        {
+            if (*theme == "dark") c = color_scheme::dark;
+            if (*theme == "light") c = color_scheme::light;
+        }
+        NSApp.appearance =
+            c == color_scheme::system
+                ? nil
+                : [NSAppearance appearanceNamed:c == color_scheme::dark ? NSAppearanceNameDarkAqua
+                                                                        : NSAppearanceNameAqua];
+    }
+    void post(std::function<void()> f) override
+    {
+        // The backend owns pending callbacks, GCD only holds a weak reference.
+        std::weak_ptr<pending> weak = queue;
+        {
+            std::lock_guard guard(queue->mutex);
+            queue->items.push_back(std::move(f));
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (auto q = weak.lock())
+          {
+              std::function<void()> fn;
+              {
+                  std::lock_guard guard(q->mutex);
+                  fn = std::move(q->items.front());
+                  q->items.pop_front();
+              }
+              fn();
+          }
+        });
+    }
+    subscription timer(int ms, bool repeat, std::function<void()> fn) override
+    {
+        auto* timer = [NSTimer timerWithTimeInterval:ms / 1000.
+                                             repeats:repeat
+                                               block:^(NSTimer*) {
+                                                 fn();
+                                               }];
+        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+        return subscription([timer] { [timer invalidate]; });
+    }
+    void message(window* parent, const message_spec& m,
+                 std::function<void(dialog_role)> done) override
+    {
+        auto* alert = [NSAlert new];
+        alert.messageText = str(m.title);
+        alert.informativeText = str(m.detail.empty() ? m.text : m.text + "\n\n" + m.detail);
+        alert.alertStyle = m.icon == message_spec::icon::error     ? NSAlertStyleCritical
+                           : m.icon == message_spec::icon::warning ? NSAlertStyleWarning
+                                                                   : NSAlertStyleInformational;
+        auto roles = m.buttons;
+        for (auto role : roles) [alert addButtonWithTitle:stock(role)];
+        auto complete = ^(NSModalResponse response) {
+          size_t index = response - NSAlertFirstButtonReturn;
+          if (done) done(index < roles.size() ? roles[index] : dialog_role::cancel);
+        };
+        if (parent)
+            [alert beginSheetModalForWindow:handle(parent) completionHandler:complete];
+        else
+            post([alert, complete] { complete([alert runModal]); });
+    }
+    void choose_files(window* parent, const file_dialog_spec& spec,
+                      std::function<void(std::vector<std::string>)> done) override
+    {
+        using mode = enum file_dialog_spec::mode;
+        NSSavePanel* panel;
+        if (spec.mode == mode::save)
+            panel = NSSavePanel.savePanel;
+        else
+        {
+            auto* open = NSOpenPanel.openPanel;
+            open.canChooseDirectories = spec.mode == mode::folder;
+            open.canChooseFiles = !open.canChooseDirectories;
+            open.allowsMultipleSelection = spec.mode == mode::open_many;
+            panel = open;
+        }
+        panel.title = str(spec.title);
+        if (!spec.initial_path.empty())
+            panel.directoryURL = [NSURL fileURLWithPath:str(spec.initial_path)];
+        auto complete = ^(NSModalResponse response) {
+          std::vector<std::string> paths;
+          if (response == NSModalResponseOK)
+          {
+              NSArray<NSURL*>* urls = [panel isKindOfClass:NSOpenPanel.class]
+                                          ? ((NSOpenPanel*)panel).URLs
+                                          : @[ panel.URL ];
+              for (NSURL* url in urls) paths.emplace_back(url.fileSystemRepresentation);
+          }
+          done(std::move(paths));
+        };
+        if (parent)
+            [panel beginSheetModalForWindow:handle(parent) completionHandler:complete];
+        else
+            [panel beginWithCompletionHandler:complete];
+    }
+    void print(window*, print_job job) override
+    {
+        if (job.done) job.done(false, "Printing is unavailable in the Cocoa preview.");
+    }
+    void set_clipboard(const std::string& text) override
+    {
+        auto* pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb setString:str(text) forType:NSPasteboardTypeString];
+    }
+    void read_clipboard_text(std::function<void(std::optional<std::string>)> done) override
+    {
+        auto* text = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        done(text ? std::optional<std::string>(text.UTF8String) : std::nullopt);
+    }
+    void set_clipboard_image(int w, int h, pixel_format fmt, const uint8_t* data,
+                             size_t stride) override
+    {
+        bitmap img(w, h, fmt, data, stride);
+        auto* pb = NSPasteboard.generalPasteboard;
+        [pb clearContents];
+        [pb writeObjects:@[ img.value ]];
+    }
+    void read_clipboard_image(std::function<void(std::optional<sys::decoded_image>)> done) override
+    {
+        auto* data = [NSPasteboard.generalPasteboard dataForType:NSPasteboardTypeTIFF];
+        if (!data) data = [NSPasteboard.generalPasteboard dataForType:NSPasteboardTypePNG];
+        done(data ? sys::decode_image({static_cast<const uint8_t*>(data.bytes), data.length})
+                  : std::nullopt);
+    }
+    std::unique_ptr<rap::image> create_image(int w, int h, pixel_format fmt, const uint8_t* data,
+                                             size_t stride) override
+    {
+        if (w <= 0 || h <= 0 || !data || stride < size_t(w) * 4) return {};
+        return std::make_unique<bitmap>(w, h, fmt, data, stride);
+    }
+    bool save_snapshot(window* w, const std::string& path) override
+    {
+        NSWindow* target = handle(w);
+        if (!target)
+            for (NSWindow* candidate in NSApp.orderedWindows)
+                if ([candidate isKindOfClass:RAPWindow.class])
+                {
+                    target = candidate;
+                    break;
+                }
+        auto* content = target.contentView;
+        if (!content) return false;
+        [content layoutSubtreeIfNeeded];
+        auto* rep = [content bitmapImageRepForCachingDisplayInRect:content.bounds];
+        [content cacheDisplayInRect:content.bounds toBitmapImageRep:rep];
+        // The standard window background is behind the content view.
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext =
+            [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [NSColor.windowBackgroundColor setFill];
+        NSRectFillUsingOperation(content.bounds, NSCompositingOperationDestinationOver);
+        [NSGraphicsContext restoreGraphicsState];
+        return [[rep representationUsingType:NSBitmapImageFileTypePNG
+                                  properties:@{}] writeToFile:str(path) atomically:YES];
+    }
+    void set_busy(bool) override {}
+
+private:
+    RAPApplicationDelegate* delegate = [RAPApplicationDelegate new];
+    struct pending
+    {
+        std::mutex mutex;
+        std::deque<std::function<void()>> items;
+    };
+    std::shared_ptr<pending> queue = std::make_shared<pending>();
+    int code = 0;
+    bool quitting = false;
+};
+}  // namespace rap::cocoa
+
+RAPPORT_BACKEND_ENTRY(cocoa, rap::cocoa::cocoa_backend)

@@ -75,7 +75,7 @@ endif()
 # missing; set RAPPORT_REQUIRE_BACKENDS to make that an error instead.
 set(backends null gtk3 gtk4 qt6 win32)
 if(APPLE)
-    set(backends null)
+    set(backends null cocoa)
 endif()
 foreach(backend IN LISTS backends)
     string(TOUPPER ${backend} upper)

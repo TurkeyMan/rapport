@@ -1405,3 +1405,10 @@ if(TARGET rapport_win32)
     add_test(NAME win32-toolbar-keyboard COMMAND rapport-win32-toolbar-keyboard-test)
     set_tests_properties(win32-toolbar-keyboard PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
 endif()
+
+if(APPLE AND TARGET rapport-frame AND TARGET rapport_cocoa)
+    add_test(NAME cocoa-frame COMMAND rapport-frame --cycle)
+    set_tests_properties(cocoa-frame PROPERTIES TIMEOUT 30
+        ENVIRONMENT "RAPPORT_NO_ACTIVATE=1"
+        PASS_REGULAR_EXPRESSION "cycle: pixels, presented [1-9]")
+endif()
