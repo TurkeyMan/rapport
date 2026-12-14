@@ -30,6 +30,15 @@ using namespace rap::cocoa;
 {
     if (auto f = changed) f();
 }
+- (void)comboBoxSelectionDidChange:(NSNotification*)note
+{
+    // The selection notification precedes AppKit copying the choice into
+    // the editor. Rapport callbacks read the field immediately.
+    NSComboBox* combo = note.object;
+    if (combo.indexOfSelectedItem < 0) return;
+    combo.stringValue = combo.objectValueOfSelectedItem;
+    if (auto f = changed) f();
+}
 - (void)textDidChange:(NSNotification*)note
 {
     if (auto f = changed) f();
@@ -159,7 +168,21 @@ public:
     {
         if ([view isKindOfClass:NSControl.class]) [(NSControl*)view setEnabled:enabled];
     }
-    void set_visible(bool show) override { view.hidden = !show; }
+    void set_visible(bool show) override
+    {
+        // In a form the label belongs to the same row as its field.
+        if ([view.superview isKindOfClass:NSGridView.class])
+        {
+            auto* grid = (NSGridView*)view.superview;
+            auto* cell = [grid cellForView:view];
+            if (cell.column == [grid columnAtIndex:1])
+            {
+                cell.row.hidden = !show;
+                return;
+            }
+        }
+        view.hidden = !show;
+    }
     void set_tooltip(const std::string& t) override { view.toolTip = str(t); }
     void focus() override { [view.window makeFirstResponder:view]; }
     bool has_focus() const override
@@ -322,23 +345,25 @@ private:
     slider_map map;
 };
 
-class cocoa_spin : public control<spin, NSStepper>
+class cocoa_spin : public control<spin, NSStackView>
 {
 public:
-    cocoa_spin(NSStepper* v, NSTextField* field, const spec::spin& s)
-        : control(v)
-        , field_(field)
+    cocoa_spin(NSStackView* row, const spec::spin& s)
+        : control(row)
     {
-        v.increment = s.step;
-        v.valueWraps = NO;
+        [field_.widthAnchor constraintEqualToConstant:48].active = YES;
+        [row addArrangedSubview:field_];
+        [row addArrangedSubview:stepper];
+        stepper.increment = s.step;
+        stepper.valueWraps = NO;
         field_.formatter = [NSNumberFormatter new];
         ((NSNumberFormatter*)field_.formatter).maximumFractionDigits = s.digits;
         set_range(s.min, s.max);
         set_value(s.value);
-        connect(v,
+        connect(stepper,
                 [this]
                 {
-                    set_value(view.doubleValue);
+                    set_value(stepper.doubleValue);
                     if (changed) changed(value());
                 });
         field_.target = action;
@@ -349,21 +374,27 @@ public:
             if (changed) changed(value());
         };
     }
-    double value() const override { return view.doubleValue; }
+    void set_enabled(bool enabled) override { stepper.enabled = field_.enabled = enabled; }
+    void focus() override { [field_.window makeFirstResponder:field_]; }
+    double value() const override
+    {
+        return std::clamp(field_.doubleValue, stepper.minValue, stepper.maxValue);
+    }
     void set_value(double v) override
     {
-        view.doubleValue = std::clamp(v, view.minValue, view.maxValue);
-        field_.doubleValue = value();
+        stepper.doubleValue = std::clamp(v, stepper.minValue, stepper.maxValue);
+        field_.doubleValue = stepper.doubleValue;
     }
     void set_range(double a, double b) override
     {
-        view.minValue = a;
-        view.maxValue = b;
+        stepper.minValue = a;
+        stepper.maxValue = b;
     }
     void on_changed(std::function<void(double)> f) override { changed = std::move(f); }
 
 private:
-    NSTextField* field_;
+    NSTextField* field_ = [NSTextField new];
+    NSStepper* stepper = [NSStepper new];
     std::function<void(double)> changed;
 };
 
@@ -389,15 +420,16 @@ public:
     cocoa_combo(NSComboBox* v, const spec::combo& s)
         : control(v)
     {
+        connect(v, {});
         set_items(s.items);
         set_text(s.text);
-        connect(v, {});
-        v.delegate = action;
     }
     void set_items(std::vector<std::string> items) override
     {
+        view.delegate = nil;
         [view removeAllItems];
         for (auto& item : items) [view addItemWithObjectValue:str(item)];
+        view.delegate = action;
     }
     std::string text() const override { return view.stringValue.UTF8String; }
     void set_text(const std::string& s) override { view.stringValue = str(s); }
@@ -507,6 +539,7 @@ private:
 #include "cocoa_canvas.h"
 #include "cocoa_controls.h"
 #include "cocoa_table.h"
+#include "cocoa_tree.h"
 
 @interface RAPWindow : NSWindow <NSWindowDelegate>
 {
@@ -648,14 +681,16 @@ static NSStackView* stack(bool vertical = false)
     return s;
 }
 
-static void pin(NSView* view, NSView* parent, CGFloat margin)
+static void pin(NSView* view, NSView* parent, CGFloat margin, bool fill = true)
 {
     view.translatesAutoresizingMaskIntoConstraints = NO;
     [parent addSubview:view];
     [NSLayoutConstraint activateConstraints:@[
         [view.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor constant:margin],
         [view.topAnchor constraintEqualToAnchor:parent.topAnchor constant:margin],
-        [view.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor constant:-margin],
+        fill ? [view.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor constant:-margin]
+             : [view.trailingAnchor constraintLessThanOrEqualToAnchor:parent.trailingAnchor
+                                                             constant:-margin],
         [view.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor constant:-margin]
     ]];
 }
@@ -860,7 +895,7 @@ private:
     {
         page p;
         auto* previous = std::exchange(owner_, &p.widgets);
-        p.root = build(n, true);
+        p.root = build(n, false);
         owner_ = previous;
         return p;
     }
@@ -868,7 +903,21 @@ private:
     {
         auto* box = [NSBox new];
         box.title = title(s.title);
-        pin(build(s.content.front(), true), box.contentView, 0);
+        auto* content = build(s.content.front(), true);
+        // A fixed-width field should not force every sibling group to that width.
+        pin(content, box.contentView, 0, !pixels(s.content.front().common.width));
+        auto* width = [box.widthAnchor
+            constraintGreaterThanOrEqualToConstant:content.fittingSize.width +
+                                                   2 * box.contentViewMargins.width];
+        width.priority = NSLayoutPriorityDefaultHigh;
+        width.active = YES;
+        // NSBox can collapse below its title when a sibling takes spare space.
+        auto* minimum = [box.heightAnchor
+            constraintGreaterThanOrEqualToConstant:content.fittingSize.height +
+                                                   NSHeight(box.titleRect) +
+                                                   2 * box.contentViewMargins.height];
+        minimum.priority = NSLayoutPriorityDefaultHigh;
+        minimum.active = YES;
         return add<control<widget>>(n, box).view;
     }
     NSView* make(const node& n, const spec::stack& s, bool)
@@ -1007,12 +1056,7 @@ private:
     }
     NSView* make(const node& n, const spec::spin& s, bool)
     {
-        auto* field = [NSTextField new];
-        [field.widthAnchor constraintEqualToConstant:48].active = YES;
-        auto* row = stack();
-        [row addArrangedSubview:field];
-        [row addArrangedSubview:add<cocoa_spin>(n, [NSStepper new], field, s).view];
-        return row;
+        return add<cocoa_spin>(n, stack(), s).view;
     }
     NSView* make(const node& n, const spec::canvas& s, bool)
     {
@@ -1027,6 +1071,10 @@ private:
         scroll.borderType = s.frame ? NSBezelBorder : NSNoBorder;
         add<cocoa_text>(n, scroll, s);
         return scroll;
+    }
+    NSView* make(const node& n, const spec::tree& s, bool)
+    {
+        return add<cocoa_tree>(n, [NSScrollView new], s, row_height_).view;
     }
     NSView* make(const node& n, const spec::list& s, bool)
     {
@@ -1069,7 +1117,8 @@ private:
             NSView* label = i < s.label_widgets.size() && s.label_widgets[i]
                                 ? build(*s.label_widgets[i], false)
                                 : [NSTextField labelWithString:title(s.labels[i])];
-            [grid addRowWithViews:@[ label, build(s.fields[i], false) ]];
+            auto* row = [grid addRowWithViews:@[ label, build(s.fields[i], false) ]];
+            row.hidden = !s.fields[i].common.visible;
         }
         CGFloat width = 0;
         for (NSUInteger i = 0; i < s.fields.size(); ++i)
@@ -1077,7 +1126,11 @@ private:
         [grid columnAtIndex:0].width = width;
         [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
         [grid columnAtIndex:1].xPlacement = NSGridCellPlacementFill;
-        [grid.heightAnchor constraintEqualToConstant:grid.fittingSize.height].active = YES;
+        for (size_t i = 0; i < s.fields.size(); ++i)
+            if (pixels(s.fields[i].common.width))
+                [grid cellAtColumnIndex:1 rowIndex:i].xPlacement = NSGridCellPlacementLeading;
+        [grid setContentHuggingPriority:NSLayoutPriorityDefaultHigh
+                         forOrientation:NSLayoutConstraintOrientationVertical];
         if (n.common.handle) add<control<widget>>(n, grid);
         return grid;
     }
