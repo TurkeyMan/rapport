@@ -949,7 +949,12 @@ private:
             if (auto width = pixels(n.common.width))
                 [v.widthAnchor constraintEqualToConstant:width].active = YES;
             if (auto height = pixels(n.common.height))
-                [v.heightAnchor constraintEqualToConstant:height].active = YES;
+            {
+                if (vertical && n.common.stretch)
+                    [v.heightAnchor constraintGreaterThanOrEqualToConstant:height].active = YES;
+                else
+                    [v.heightAnchor constraintEqualToConstant:height].active = YES;
+            }
         }
         if (n.common.stretch || std::holds_alternative<spec::spacer>(n.spec))
         {
