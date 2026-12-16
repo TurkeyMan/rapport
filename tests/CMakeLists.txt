@@ -1077,6 +1077,19 @@ if(TARGET rapport_win32)
     set_tests_properties(win32-layout-current PROPERTIES
         ENVIRONMENT RAPPORT_NO_ACTIVATE=1 SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+    # A list on a page not shown yet, scrolled while it has no height: the
+    # scroll's made once it's sized, its rows in view.
+    add_executable(rapport-win32-list-unsized-test win32_list_unsized_test.cpp)
+    target_link_libraries(rapport-win32-list-unsized-test PRIVATE rapport::rapport user32 comctl32)
+    if(RAPPORT_STATIC)
+        target_link_libraries(rapport-win32-list-unsized-test PRIVATE rapport::backend_win32)
+        target_compile_definitions(rapport-win32-list-unsized-test PRIVATE RAPPORT_TEST_BUILTIN_WIN32)
+    endif()
+    add_dependencies(rapport-win32-list-unsized-test rapport_win32)
+    add_test(NAME win32-list-unsized COMMAND rapport-win32-list-unsized-test)
+    set_tests_properties(win32-list-unsized PROPERTIES
+        ENVIRONMENT RAPPORT_NO_ACTIVATE=1 SKIP_RETURN_CODE 77 TIMEOUT 60)
+
     # ui::post's functions destroyed, never leaked: past the queue's limit,
     # and still queued when the backend's torn down (#108). No windows.
     add_executable(rapport-win32-post-teardown-test win32_post_teardown_test.cpp)
