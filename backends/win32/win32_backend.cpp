@@ -7602,7 +7602,31 @@ public:
     // On the list's rows as they'll be laid out (with_layout, #108).
     void scroll_to(size_t row, scroll_align align) override
     {
-        with_layout([this, row, align] { scroll_to_now(row, align); });
+        unsized_view_ = nullptr;  // the latest one asked for only
+        with_layout([this, row, align] { once_sized([this, row, align] { scroll_to_now(row, align); }); });
+    }
+    // A list on a page not shown yet has no height, and no layout to come
+    // gives it one: scrolled then, the list_view goes to a row before its
+    // first, drawing nothing, or past it, and stays there once it's sized.
+    // So what scrolls it waits for a size with room for a row (size_proc).
+    void once_sized(std::function<void()> f)
+    {
+        if (!has_room())
+            unsized_view_ = std::move(f);
+        else
+            f();
+    }
+    bool has_room() const { return rows_area_px() >= std::max(row_px(), 1); }
+    void sized()
+    {
+        if (!unsized_view_ || !has_room()) return;
+        // Within a layout, once it's done: at the size it ends with.
+        win_.after_layout_or_now(
+            [this, me = std::weak_ptr<bool>(focus_token_), alive = std::weak_ptr<bool>(win_.layout_alive)]
+            {
+                if (alive.expired() || me.expired() || !unsized_view_ || !has_room()) return;
+                std::exchange(unsized_view_, nullptr)();
+            });
     }
     void scroll_to_now(size_t row, scroll_align align)
     {
@@ -7632,7 +7656,8 @@ public:
     // rows as they'll be laid out (with_layout).
     void set_row_offset(size_t row, float offset) override
     {
-        with_layout([this, row, offset] { set_row_offset_now(row, offset); });
+        unsized_view_ = nullptr;
+        with_layout([this, row, offset] { once_sized([this, row, offset] { set_row_offset_now(row, offset); }); });
     }
     void set_row_offset_now(size_t row, float offset)
     {
@@ -8893,6 +8918,7 @@ private:
         }
         const LRESULT r = DefSubclassProc(h, msg, wp, lp);
         if (msg == WM_SIZE || msg == wm_rapport_fill_last) self->fill_last();
+        if (msg == WM_SIZE) self->sized();
         return r;
     }
     static LRESULT CALLBACK auto_scroll_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data)
@@ -9173,6 +9199,7 @@ private:
     int row_params_smoothing_ = -1;           // the smoothing row_params_ were made for (0 off, 1, 2 ClearType)
     std::map<std::string, com<ID2D1Bitmap>> file_icons_;  // per extension, for row_target_
     bool checks_ = false;                                 // a checkbox at the start of column 0
+    std::function<void()> unsized_view_;                  // a scroll asked for with no height to scroll in (once_sized)
     bool file_view_ = false;                              // Windows 11 file_view: column 0's content inset
     bool compact_ = false;                                // spec::list::compact
     std::optional<float> fixed_;                          // spec::list::row_height
